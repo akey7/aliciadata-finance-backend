@@ -295,6 +295,7 @@ def load_exogenous(
     print(f"Loaded exogenous variables {', '.join(symbols)} from {start} to {end}")
     return exogenous_df
 
+
 # Environment variables holding the names of the two top-level folders inside
 # the one frontend S3 bucket. Dev and production share the bucket and differ only
 # in these folder names.
