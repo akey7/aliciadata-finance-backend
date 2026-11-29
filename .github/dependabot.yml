@@ -28,4 +28,4 @@ updates:
       # updates still arrive one per pull request, so each can be checked on
       # its own.
       python-minor-and-patch:
-        update-types: ["minor", "patch"]
+        update-types: ["minor", "patch"]  
