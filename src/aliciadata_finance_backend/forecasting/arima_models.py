@@ -259,7 +259,7 @@ class ArimaModels:
         bic = train_result["bic"]
         return bool((bic == bic.min()).sum() > 1)
 
-    def predict(self, orginal_ts):
+    def predict(self, original_ts):
         """
         Predict the next time step beyond the training of the model.
         Return the prediction in units of the original time series.
@@ -275,5 +275,5 @@ class ArimaModels:
             The next value in the time series.
         """
         forecast = self.final_model.forecast(steps=1)
-        pred = orginal_ts.iloc[-1] * np.exp(forecast.iloc[0])
+        pred = original_ts.iloc[-1] * np.exp(forecast.iloc[0])
         return pred

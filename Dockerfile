@@ -31,7 +31,6 @@ COPY README.md ./
 COPY config/ ./config/
 COPY scripts/ ./scripts/
 COPY src/ ./src/
-COPY tests/ ./tests/
 RUN uv sync --locked --no-dev
 
 RUN useradd appuser --create-home && mkdir input && chown appuser input && chown -R appuser /app
