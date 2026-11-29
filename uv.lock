@@ -46,7 +46,7 @@ requires-dist = [
     { name = "botocore", specifier = "~=1.44.3" },
     { name = "exchange-calendars", specifier = "~=4.13.3" },
     { name = "h5py", specifier = "~=3.16.0" },
-    { name = "massive", specifier = ">=2.10,<2.12" },
+    { name = "massive", specifier = ">=2.10,<2.13" },
     { name = "numpy", specifier = "~=2.5.4" },
     { name = "pandas", specifier = "~=3.1.1" },
     { name = "pandas-datareader", specifier = "~=0.11.1" },
@@ -93,16 +93,16 @@ wheels = [
 
 [[package]]
 name = "boto3"
-version = "1.44.9"
+version = "1.44.12"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
     { name = "jmespath" },
     { name = "s3transfer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/24/43/993eec3594eab145ec751af0ef1dadbad0beb01b304b99d7ed0b68c31a71/boto3-1.44.9.tar.gz", hash = "sha256:da4199076833547445a7181e38e833f476808142df95084b2b46c8b2a107aa66", size = 112771, upload-time = "2026-11-21T01:33:36.737Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/00/96/e538b78f081041395c531cff509e505be16f1003fb4e4e87b33a2573dbec/boto3-1.44.12.tar.gz", hash = "sha256:7459cd7a476eef9a5a8044f5cd6b2dfa47cef0fcb74aefa951e154c5102b1199", size = 112746, upload-time = "2026-11-25T20:18:18.198Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9e/66/73c8c57119a8acf3688dfbe95c4648e8b3e4d6a7a3783b0619b65d201f02/boto3-1.44.9-py3-none-any.whl", hash = "sha256:aff889e8ca6f6006f0b5658b712941471d21e4675d6d48421974a20a5a17a918", size = 140157, upload-time = "2026-11-21T01:33:34.542Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/7a/251809e37bf31f726f710424979f5b22ac8c2a4ce5f53fb4b70997ef398e/boto3-1.44.12-py3-none-any.whl", hash = "sha256:9f1cf241303edb523af912ebdc001e0563301d9ba8eef076d25fe9a8bfb6efaf", size = 140171, upload-time = "2026-11-25T20:18:15.769Z" },
 ]
 
 [[package]]
@@ -484,16 +484,16 @@ wheels = [
 
 [[package]]
 name = "massive"
-version = "2.11.0"
+version = "2.12.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
     { name = "urllib3" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a3/d0/88022ff25a1c510d1f518f44c7417a951ed9dabf9620617db7c50494b8ab/massive-2.11.0.tar.gz", hash = "sha256:cc1648321fd0ba85a08fca337c97e54de8fec44177d1b9450122935df14bbfb6", size = 56652, upload-time = "2026-11-19T14:48:19.424Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/90/b5/7eb19f8e2ff9ad5e8bdfb343c1bcc1560125b49fec0c20cda7514b6a3db4/massive-2.12.0.tar.gz", hash = "sha256:f84a68d912deee911da1b063ccf1abe4cb17cf92f8bfb7026248d4b0b0643b42", size = 57351, upload-time = "2026-11-23T18:28:40.682Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c6/e7/0a3f9f76c7a966b69aa0401f3531309f20c574bb61972e3d9ca36f5de1b7/massive-2.11.0-py3-none-any.whl", hash = "sha256:34072169666ee64620c384dd8b0bc017fe1b8708b4df2d3d4c2a94a10cb233a4", size = 75043, upload-time = "2026-11-19T14:48:20.449Z" },
+    { url = "https://files.pythonhosted.org/packages/57/b4/a25d574fa2e22bb1ee9b3a6d3aaffa00a4784ddd1cc029d508851f4c4cd2/massive-2.12.0-py3-none-any.whl", hash = "sha256:e2d2e1f299431828f3ea7b7d7e5e0a69ac9895d3c3d8237cb6e4833ffb859522", size = 75731, upload-time = "2026-11-23T18:28:41.645Z" },
 ]
 
 [[package]]
