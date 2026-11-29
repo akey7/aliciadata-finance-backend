@@ -15,9 +15,9 @@ This project is intended both as a quantitative-methods demonstration and as an 
 
 ## Documentation
 
-**Quantitative methods and interpretation:** [Methods and Results (blog post)](https://akey7.github.io/posts/aliciadata-finance/)
+**Quantitative methods and interpretation:** [AliciaData Finance Methods and Results v2.7.x](https://akey7.github.io/posts/aliciadata-finance-v-2-7/)
 
-**System Design** [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md)
+**System Design:** [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md)
 
 **Interface Contract Between Backend and Frontend:** [docs/INTERFACE_CONTRACT.md](docs/INTERFACE_CONTRACT.md)
 
