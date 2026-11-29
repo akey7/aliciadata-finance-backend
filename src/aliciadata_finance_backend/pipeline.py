@@ -1,0 +1,749 @@
+"""
+One backend run: download (or load cached) prices, ARIMA forecasts (or load
+cached), forecast metrics, portfolio optimization, a walk-forward portfolio
+backtest, then upload all six frontend files.
+
+The time series settings (training window, scored days), the portfolio
+optimization settings (weight cap, frontier points, random portfolios, seed),
+and the backtest settings (training window, scored days, rebalance interval)
+come from the configuration file, passed in as a TimeSeriesConfig, a
+PortfolioOptimizationConfig, and a PortfolioBacktestConfig (see config.py).
+The forecasts and the backtest each have their own number of scored days.
+
+Order of operations:
+1. Price data: one download of price_download_sessions() trading days,
+   cached per run date in input/annual/. A cached download too short for the
+   steps below is downloaded again once. With an as-of date (as_of_date), the
+   prices are cut off after that session before any step below sees them, so
+   the run is the one that data ending that day would give; the as-of date
+   names the date folder and the download also covers the sessions after it.
+   The exogenous variables (the ARIMAX regressors, such as the S&P 500
+   index) are downloaded with the tickers over the same range, cached apart
+   from them in input/exogenous/, cut off at the as-of date the same way, and
+   checked against the sessions the forecasts use (load_exogenous()).
+2. ARIMA and ARIMAX (regressed on the lagged exogenous variables): trained
+   on the last TimeSeriesConfig.arima_window_sessions of that data, cached as
+   output/time_series/<as-of date>/all_forecasts.csv (a cached CSV whose rows
+   do not match the data and settings, or that has no ARIMAX forecasts, is
+   retrained). Metrics on those forecasts are written next to it as
+   all_forecasts_metadata.yml.
+3. Optimization: on the last PortfolioBacktestConfig.training_window_closes
+   sessions, with the last DTB3 rate dated before the as-of date, written to
+   output/portfolio_optimization/<as-of date>/. Its invariants are checked
+   before the files are written, and the written .h5 and .yml files are read
+   back and checked against each other before any upload.
+4. Backtest: the max Sharpe ratio portfolio against equal weights over the
+   last PortfolioBacktestConfig.evaluation_window_length scored days, which
+   are set independently of the forecasts' scored days, on the last
+   PortfolioBacktestConfig.sessions_needed sessions, which must be complete
+   consecutive NYSE sessions. Written to the same folder as the optimization
+   and checked the same way. Its metadata also records step 3's result as
+   final_optimization, and that record is checked against step 3's two files.
+5. Upload, only after every step above succeeded, to the one frontend bucket
+   under <folder>/<as-of date>/: all_forecasts.csv, all_forecasts_metadata.yml,
+   portfolio_optimization_plot_data.h5, portfolio_backtest_daily.csv,
+   portfolio_backtest_metadata.yml, then optimization_metadata.yml last, so
+   the metadata file marks a complete date (see docs/INTERFACE_CONTRACT.md).
+
+Network, S3, and model training are passed in as dependencies so the
+orchestration can be tested without them.
+"""
+
+import datetime
+import os
+from dataclasses import dataclass
+from typing import Callable, Protocol
+import pandas as pd
+from aliciadata_finance_backend.config import (
+    ExogenousVariable,
+    PortfolioBacktestConfig,
+    PortfolioOptimizationConfig,
+    TimeSeriesConfig,
+)
+from aliciadata_finance_backend.data.date_manager import (
+    DateManager,
+    nyse_sessions_ending,
+)
+from aliciadata_finance_backend.data.prices import (
+    exogenous_gaps,
+    last_n_sessions,
+    pivot_close_wide,
+    sessions_through,
+    weekdays_after,
+)
+from aliciadata_finance_backend.data.ticker_download_manager import (
+    TickerDownloadManager,
+)
+from aliciadata_finance_backend.forecasting.ticker_predict import (
+    ARIMA_SUFFIX,
+    ARIMAX_SUFFIX,
+    ArimaWalkForward,
+    ForecastTrainer,
+    load_or_train_forecasts,
+)
+from aliciadata_finance_backend.forecasting.metrics import (
+    build_forecast_metadata,
+    write_forecast_metadata,
+)
+from aliciadata_finance_backend.optimization.backtest import (
+    build_backtest_metadata,
+    build_final_optimization,
+    run_portfolio_backtest,
+    verify_backtest_files,
+    verify_final_optimization,
+    write_backtest_daily,
+    write_backtest_metadata,
+)
+from aliciadata_finance_backend.optimization.portfolio import (
+    get_risk_free_rate_history,
+    risk_free_rate_before,
+)
+from aliciadata_finance_backend.optimization.workflow import (
+    build_optimization_metadata,
+    run_portfolio_optimization,
+    verify_optimization_files,
+    write_optimization_metadata,
+    write_plot_data_h5,
+)
+from aliciadata_finance_backend.storage.layout import (
+    ALL_FORECASTS_FILENAME,
+    ALL_FORECASTS_METADATA_FILENAME,
+    CONTRACT_VERSION,
+    OPTIMIZATION_METADATA_FILENAME,
+    OPTIMIZATION_PLOT_DATA_FILENAME,
+    OUTPUT_ROOT,
+    PORTFOLIO_BACKTEST_DAILY_FILENAME,
+    PORTFOLIO_BACKTEST_METADATA_FILENAME,
+    PORTFOLIO_OPTIMIZATION,
+    TIME_SERIES,
+    as_of_date_str,
+    ensure_parent_dir,
+    local_output_path,
+    object_key,
+)
+from aliciadata_finance_backend.storage.s3_uploader import BUCKET_NAME_ENV, S3Uploader
+
+# Extra sessions requested from the API beyond required_sessions(), so that an
+# off-by-one in counting sessions, or a session missing from the data, does
+# not leave the run short.
+PRICE_DOWNLOAD_MARGIN_SESSIONS = 5
+
+
+def required_sessions(
+    ts_config: TimeSeriesConfig, bt_config: PortfolioBacktestConfig
+) -> int:
+    """
+    Trading sessions every run needs: enough for the walk-forward ARIMA
+    (TimeSeriesConfig.arima_window_sessions) and the backtest
+    (PortfolioBacktestConfig.sessions_needed), whichever is larger. The
+    optimization's window is the last part of the backtest's. Pure function.
+    """
+    return max(ts_config.arima_window_sessions, bt_config.sessions_needed)
+
+
+def first_rebalance_date(
+    wide_df: pd.DataFrame, bt_config: PortfolioBacktestConfig
+) -> pd.Timestamp:
+    """
+    The backtest's first rebalance date for prices ending on their last
+    session: the close that ends the first training window of the last
+    PortfolioBacktestConfig.sessions_needed sessions. It is the run's
+    earliest optimization date, so the risk-free rate history must reach
+    back before it. Pure function.
+    """
+    backtest_prices = last_n_sessions(wide_df, bt_config.sessions_needed)
+    return backtest_prices.index[bt_config.training_window_returns]
+
+
+def utc_timestamp(now: datetime.datetime | None = None) -> str:
+    """
+    A UTC time as YYYY-MM-DDTHH:MM:SSZ: now, if given (a naive datetime is
+    taken to be UTC), otherwise the current time.
+    """
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    elif now.tzinfo is not None:
+        now = now.astimezone(datetime.timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def with_provenance(metadata: dict, computed_at: str) -> dict:
+    """
+    A metadata file's contents with its provenance added: computed_at (when
+    the run computed it, UTC) and contract_version (the version of
+    docs/INTERFACE_CONTRACT.md it follows, layout.CONTRACT_VERSION). Both
+    say when and how a date folder was made, which matters because a run
+    for a past date makes it after that date. Pure function; the input is
+    not modified.
+    """
+    return {
+        **metadata,
+        "computed_at": computed_at,
+        "contract_version": CONTRACT_VERSION,
+    }
+
+
+def price_download_sessions(
+    ts_config: TimeSeriesConfig, bt_config: PortfolioBacktestConfig
+) -> int:
+    """
+    Trading sessions requested from the API: required_sessions() plus
+    PRICE_DOWNLOAD_MARGIN_SESSIONS. Pure function.
+    """
+    return required_sessions(ts_config, bt_config) + PRICE_DOWNLOAD_MARGIN_SESSIONS
+
+
+PRICE_DOWNLOAD_FOLDER = os.path.join("input", "annual")
+# The exogenous variables' cache, apart from the tickers being modeled.
+EXOGENOUS_DOWNLOAD_FOLDER = os.path.join("input", "exogenous")
+
+
+def load_exogenous(
+    tdm: TickerDownloadManager,
+    symbols: tuple[str, ...],
+    *,
+    days_in_past: int,
+    refresh_data: bool,
+    as_of_date: pd.Timestamp | None,
+    sessions: pd.DatetimeIndex,
+) -> pd.DataFrame:
+    """
+    Get the exogenous variables' values (the ARIMAX regressors) for a run,
+    and check them against the sessions the forecasts use.
+
+    1. Today's cached download in EXOGENOUS_DOWNLOAD_FOLDER, or a new one
+       over days_in_past business days, the same range as the tickers'
+       (TickerDownloadManager.get_latest_exogenous()).
+    2. Values after as_of_date are cut off, as for the tickers.
+    3. If the cache lacks a symbol or starts after the first of sessions
+       (for example, one written for a later as-of date), it is downloaded
+       again once. A session missing inside the range is not downloaded
+       again: a new download would normally have the same gap.
+    4. Each symbol's missing sessions are printed. A symbol with no value on
+       any of sessions fails the run.
+
+    Parameters
+    ----------
+    tdm : TickerDownloadManager
+        Downloads and caches the values.
+
+    symbols : tuple[str, ...]
+        The exogenous variables' symbols (ModelingConfig.exogenous_symbols).
+
+    days_in_past : int
+        Business days to download, as for the tickers' download.
+
+    refresh_data : bool
+        If True, download even if today's file is cached.
+
+    as_of_date : pd.Timestamp or None
+        The run's as-of date, or None for the latest session.
+
+    sessions : pd.DatetimeIndex
+        The sessions of the tickers' prices that the forecasts use.
+
+    Returns
+    -------
+    pd.DataFrame
+        The values, one column per symbol (pivot_close_wide()), up to the
+        as-of date.
+
+    Raises
+    ------
+    ValueError
+        If a symbol has no value on any of sessions.
+    """
+
+    def load(use_cache: bool) -> tuple[pd.DataFrame, object, object]:
+        long_df, start, end = tdm.get_latest_exogenous(
+            list(symbols),
+            EXOGENOUS_DOWNLOAD_FOLDER,
+            days_in_past=days_in_past,
+            use_cache=use_cache,
+        )
+        wide = pivot_close_wide(long_df)
+        if as_of_date is not None:
+            wide = sessions_through(wide, as_of_date)
+        return wide, start, end
+
+    first_session = pd.DatetimeIndex(sessions).min().normalize()
+    exogenous_df, start, end = load(use_cache=not refresh_data)
+    covers = (
+        all(symbol in exogenous_df.columns for symbol in symbols)
+        and len(exogenous_df) > 0
+        and exogenous_df.index.min().normalize() <= first_session
+    )
+    if not covers and not refresh_data:
+        print(
+            "Cached exogenous values do not cover every variable from "
+            f"{first_session:%Y-%m-%d}; downloading again."
+        )
+        exogenous_df, start, end = load(use_cache=False)
+    gaps = exogenous_gaps(exogenous_df, list(symbols), sessions)
+    for symbol, missing in gaps.items():
+        if len(missing) == len(sessions):
+            raise ValueError(
+                f"The exogenous variable {symbol} has no value on any of the "
+                f"{len(sessions)} sessions the forecasts use."
+            )
+        if missing:
+            print(
+                f"Warning: the exogenous variable {symbol} has no value on "
+                f"{len(missing)} of the {len(sessions)} sessions the forecasts use "
+                f"(the first on {missing[0]:%Y-%m-%d})."
+            )
+    print(f"Loaded exogenous variables {', '.join(symbols)} from {start} to {end}")
+    return exogenous_df
+
+# Environment variables holding the names of the two top-level folders inside
+# the one frontend S3 bucket. Dev and production share the bucket and differ only
+# in these folder names.
+PORTFOLIO_FOLDER_ENV = "S3_PORTFOLIO_OPTIMIZATION_FOLDER"
+TIME_SERIES_FOLDER_ENV = "S3_TIME_SERIES_FOLDER"
+
+
+class Uploader(Protocol):
+    """
+    Anything that uploads a local file to a full object key in the frontend
+    bucket, e.g. S3Uploader.
+    """
+
+    def upload_file(self, local_filename: str, object_key: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class PipelineResult:
+    """
+    What a run produced: the as-of date, the local files written, whether
+    ARIMA models were trained (False when the cached forecasts were reused),
+    and the object keys uploaded, in upload order (empty when uploads were
+    skipped).
+    """
+
+    as_of: str
+    forecasts_path: str
+    forecasts_metadata_path: str
+    plot_data_path: str
+    metadata_path: str
+    backtest_daily_path: str
+    backtest_metadata_path: str
+    trained_arima: bool
+    uploaded: tuple[str, ...]
+
+
+def upload_folders() -> tuple[str, str]:
+    """
+    Check the environment for everything an upload needs, and return the
+    time series and portfolio optimization folder names. Raises RuntimeError
+    naming every variable that is not set: the bucket name and both folders.
+    """
+    envs = (BUCKET_NAME_ENV, TIME_SERIES_FOLDER_ENV, PORTFOLIO_FOLDER_ENV)
+    values = {env: os.getenv(env) for env in envs}
+    missing = [env for env, value in values.items() if not value]
+    if missing:
+        raise RuntimeError(
+            f"Missing environment variable(s) {', '.join(missing)}; set them in .env "
+            "or run with --no-upload."
+        )
+    return values[TIME_SERIES_FOLDER_ENV], values[PORTFOLIO_FOLDER_ENV]
+
+
+def _prices_through(
+    all_prices: pd.DataFrame, as_of_date: pd.Timestamp | None
+) -> pd.DataFrame:
+    """
+    The prices a run may use: all of them when as_of_date is None, otherwise
+    only the sessions on or before it (data.prices.sessions_through()).
+    Raises ValueError if as_of_date is after the latest session in the data,
+    which no longer download can fix.
+    """
+    if as_of_date is None:
+        return all_prices
+    latest = all_prices.index.max()
+    if len(all_prices) and as_of_date.normalize() > latest.normalize():
+        raise ValueError(
+            f"The as-of date {as_of_date:%Y-%m-%d} is after the latest session in "
+            f"the price data ({latest:%Y-%m-%d})."
+        )
+    return sessions_through(all_prices, as_of_date)
+
+
+def _check_as_of_is_a_session(
+    wide_df: pd.DataFrame, as_of_date: pd.Timestamp | None
+) -> None:
+    """
+    Raise ValueError unless as_of_date (when given) is the last session of
+    wide_df, the prices already cut off at it: otherwise it is a weekend, an
+    NYSE holiday, or a session missing from the data, and the run would
+    silently use an earlier date.
+    """
+    if as_of_date is None:
+        return
+    last = wide_df.index.max()
+    if last.normalize() != as_of_date.normalize():
+        raise ValueError(
+            f"The as-of date {as_of_date:%Y-%m-%d} is not a session in the price "
+            f"data (a weekend, an NYSE holiday, or a session missing from the "
+            f"data); the last session before it is {last:%Y-%m-%d}."
+        )
+
+
+def run_pipeline(
+    upload: bool = True,
+    retrain_arima: bool = False,
+    refresh_data: bool = False,
+    arima_workers: int | None = None,
+    *,
+    ts_config: TimeSeriesConfig,
+    po_config: PortfolioOptimizationConfig,
+    bt_config: PortfolioBacktestConfig,
+    tdm: TickerDownloadManager | None = None,
+    trainer: ForecastTrainer | None = None,
+    uploader: Uploader | None = None,
+    risk_free_history_getter: Callable[
+        [DateManager, pd.Timestamp], pd.DataFrame
+    ] = get_risk_free_rate_history,
+    sessions_getter: Callable[
+        [pd.Timestamp, int], pd.DatetimeIndex
+    ] = nyse_sessions_ending,
+    dm: DateManager | None = None,
+    output_root: str = OUTPUT_ROOT,
+    as_of_date: pd.Timestamp | None = None,
+    cache_date: str | None = None,
+    computed_at: str | None = None,
+    exogenous_variables: tuple[ExogenousVariable, ...],
+) -> PipelineResult:
+    """
+    Run the whole backend: prices, ARIMA forecasts, portfolio optimization,
+    and uploads. Nothing is uploaded unless every computation succeeded. If
+    an upload fails, the error propagates immediately; because
+    optimization_metadata.yml is uploaded last, a partially uploaded date is
+    never marked complete, and re-running uploads it again.
+
+    The bucket name (S3_BUCKET_NAME) and the two top-level folder names are
+    read from the environment (load .env before calling). When upload is
+    True they, and the endpoint, region, and credentials (via S3Uploader),
+    are checked before any work starts, so a configuration error fails fast
+    instead of after a long ARIMA run.
+
+    Parameters
+    ----------
+    upload : bool, optional
+        If False, write the local output files but upload nothing.
+
+    retrain_arima : bool, optional
+        If True, retrain ARIMA models even if the as-of date's forecasts CSV
+        already exists, and overwrite it. Even when False, a cached CSV that
+        does not match the data and settings (see
+        ticker_predict.cached_forecasts_match()) is retrained; a change in the
+        training window length alone is not detected and needs this flag.
+
+    refresh_data : bool, optional
+        If True, download prices again even if today's download is cached.
+        Even when False, a cached download with fewer than
+        required_sessions() sessions up to the as-of date (e.g. one written
+        before the ARIMA window grew, or too short for a past as_of_date) is
+        downloaded again once.
+
+    arima_workers : int, optional
+        Number of worker processes for ARIMA training. Defaults to None,
+        which means half the logical CPUs (see default_worker_count() in
+        forecasting/ticker_predict.py). Ignored when trainer is given.
+
+    ts_config : TimeSeriesConfig
+        Time series settings from the configuration file: the training
+        window length and the number of scored forecast days. Required; it
+        has no default, so the configuration file is the one source of
+        truth.
+
+    po_config : PortfolioOptimizationConfig
+        Portfolio optimization settings from the configuration file: the
+        weight cap, the number of efficient-frontier points and random
+        portfolios, and the random seed. Required, like ts_config.
+
+    bt_config : PortfolioBacktestConfig
+        Portfolio backtest settings from the configuration file: the
+        training window, which the optimization uses too, the number of
+        scored backtest days, and the rebalance interval. Required, like
+        ts_config. The backtest uses po_config's weight cap.
+
+    tdm, trainer, uploader, risk_free_history_getter, sessions_getter, dm : optional
+        Dependencies, defaulting to the real implementations. Tests pass
+        doubles here to avoid network, S3, and model training.
+
+    output_root : str, optional
+        Root of the local output folder. Defaults to "output".
+
+    as_of_date : pd.Timestamp, optional
+        Run as if the price data ended on this NYSE session: every later
+        price is removed (data.prices.sessions_through()) before any step
+        uses the data, so the forecasts, optimization, backtest, risk-free
+        rate, and date folder are exactly those of a run on data ending that
+        day, with no look-ahead. The download is lengthened to cover the
+        sessions after it. Defaults to None, the latest session in the data.
+        A date equal to that latest session gives the same run as None.
+
+    cache_date : str, optional
+        A fixed "today", YYYY-MM-DD, for the default DateManager (and so for
+        the default TickerDownloadManager), which names the price and
+        risk-free rate caches in input/. A backfill passes the day it
+        downloaded on, so every one of its runs reads those files. Ignored
+        for any dependency passed in. Defaults to None, the current date.
+
+    computed_at : str, optional
+        When the run computed its results, written as computed_at to the
+        three metadata files with contract_version (see with_provenance()).
+        Defaults to None, the current UTC time when the run starts, as
+        YYYY-MM-DDTHH:MM:SSZ; tests pass a fixed value.
+
+    exogenous_variables : tuple[ExogenousVariable, ...]
+        The ARIMAX regressors from the configuration file
+        (ModelingConfig.exogenous_variables). Their values are downloaded
+        with the tickers and checked by load_exogenous(), then passed to the
+        trainer, which forecasts with ARIMAX next to ARIMA. Required, like
+        ts_config.
+
+    Returns
+    -------
+    PipelineResult
+        Summary of the run.
+
+    Raises
+    ------
+    ValueError
+        If the prices cover fewer than required_sessions() sessions up to
+        the as-of date, or as_of_date is after the latest session in the
+        data or is not a session in it (a weekend, an NYSE holiday, or a
+        session missing from the data).
+    """
+    if upload:
+        time_series_folder, portfolio_folder = upload_folders()
+        uploader = uploader if uploader is not None else S3Uploader()
+    if computed_at is None:
+        computed_at = utc_timestamp()
+
+    # 1. Prices. For a past as-of date, every later session is cut off here,
+    # before any step sees the data, and the download also covers the
+    # sessions after it.
+    n_required = required_sessions(ts_config, bt_config)
+    n_download = price_download_sessions(ts_config, bt_config)
+    arima_sessions = ts_config.arima_window_sessions
+    backtest_sessions = bt_config.sessions_needed
+    dm = dm if dm is not None else DateManager(today=cache_date)
+    if tdm is None:
+        tdm = TickerDownloadManager(PRICE_DOWNLOAD_FOLDER, dm=dm)
+    long_df, start_date, end_date = tdm.get_latest_tickers(
+        days_in_past=n_download, use_cache=not refresh_data
+    )
+    all_prices = pivot_close_wide(long_df)
+    wide_df = _prices_through(all_prices, as_of_date)
+    n_requested = n_download
+    if len(wide_df) < n_required:
+        # A past as-of date needs the sessions after it too. Counting
+        # weekdays up to the latest session overestimates them slightly,
+        # which only lengthens the download.
+        n_needed = n_download
+        if as_of_date is not None and len(all_prices):
+            n_needed += weekdays_after(as_of_date, all_prices.index.max())
+        if not refresh_data or n_needed > n_download:
+            print(
+                f"Prices cover {len(wide_df)} sessions up to the as-of date, fewer "
+                f"than the {n_required} needed; downloading again."
+            )
+            n_requested = n_needed
+            long_df, start_date, end_date = tdm.get_latest_tickers(
+                days_in_past=n_needed, use_cache=False
+            )
+            all_prices = pivot_close_wide(long_df)
+            wide_df = _prices_through(all_prices, as_of_date)
+    if len(wide_df) < n_required:
+        raise ValueError(
+            f"Downloaded prices cover {len(wide_df)} sessions up to the as-of date, "
+            f"fewer than the {n_required} needed for ARIMA ({arima_sessions}) and "
+            f"the backtest ({backtest_sessions})."
+        )
+    _check_as_of_is_a_session(wide_df, as_of_date)
+    print(f"Loaded data from {start_date} to {end_date}")
+    # 1b. Exogenous variables (the ARIMAX regressors), downloaded with the
+    # tickers over the same range, cut off at the as-of date like them, and
+    # checked against the sessions the forecasts use.
+    arima_window_df = last_n_sessions(wide_df, arima_sessions)
+    exogenous_df = load_exogenous(
+        tdm,
+        tuple(v.symbol for v in exogenous_variables),
+        days_in_past=n_requested,
+        refresh_data=refresh_data,
+        as_of_date=as_of_date,
+        sessions=arima_window_df.index,
+    )
+    as_of = as_of_date_str(wide_df.index)
+    print(f"Results will be stored under {as_of}/")
+
+    # 2. ARIMA and ARIMAX forecasts (cached per as-of date). A cached CSV
+    # without ARIMAX forecasts is retrained.
+    forecasts_path = local_output_path(
+        TIME_SERIES, as_of, ALL_FORECASTS_FILENAME, output_root
+    )
+    if trainer is None:
+        trainer = ArimaWalkForward(
+            training_window_returns=ts_config.training_window_returns,
+            n_workers=arima_workers,
+            exogenous_variables=exogenous_variables,
+        )
+    trained_arima = load_or_train_forecasts(
+        arima_window_df,
+        forecasts_path,
+        retrain=retrain_arima,
+        trainer=trainer,
+        training_window_returns=ts_config.training_window_returns,
+        exogenous_df=exogenous_df,
+        model_suffixes=(ARIMA_SUFFIX, ARIMAX_SUFFIX),
+    )
+
+    # 2b. Forecast metrics, from the CSV exactly as written (also for cached
+    # forecasts). The live forecast's training window is the last window.
+    forecasts_df = pd.read_csv(forecasts_path, index_col="pred_date", parse_dates=True)
+    window_start, window_end = ArimaWalkForward.training_window_start_end(
+        arima_window_df.index, ts_config.training_window_returns
+    )[-1]
+    forecasts_metadata_path = ensure_parent_dir(
+        local_output_path(
+            TIME_SERIES, as_of, ALL_FORECASTS_METADATA_FILENAME, output_root
+        )
+    )
+    write_forecast_metadata(
+        with_provenance(
+            build_forecast_metadata(
+                forecasts_df,
+                tdm.tickers,
+                window_start,
+                window_end,
+                eval_days=ts_config.evaluation_window_length,
+                training_window_returns=ts_config.training_window_returns,
+                exogenous_variables=exogenous_variables,
+            ),
+            computed_at,
+        ),
+        forecasts_metadata_path,
+    )
+    print(f"Saved {forecasts_metadata_path}")
+
+    # 3. Portfolio optimization. The risk-free history must reach back before
+    # the backtest's first rebalance, the earliest optimization date, which
+    # is the close that ends the first training window.
+    backtest_prices = last_n_sessions(wide_df, backtest_sessions)
+    tb3m_df = risk_free_history_getter(dm, first_rebalance_date(wide_df, bt_config))
+    risk_free_rate_data = risk_free_rate_before(tb3m_df, wide_df.index[-1])
+    print(risk_free_rate_data)
+    optimization_prices = last_n_sessions(wide_df, bt_config.training_window_closes)
+    result = run_portfolio_optimization(
+        optimization_prices,
+        risk_free_rate_data["daily_risk_free_rate"],
+        po_config,
+    )
+    plot_data_path = ensure_parent_dir(
+        local_output_path(
+            PORTFOLIO_OPTIMIZATION, as_of, OPTIMIZATION_PLOT_DATA_FILENAME, output_root
+        )
+    )
+    write_plot_data_h5(result, plot_data_path)
+    print(f"Saved {plot_data_path}")
+    metadata_path = ensure_parent_dir(
+        local_output_path(
+            PORTFOLIO_OPTIMIZATION, as_of, OPTIMIZATION_METADATA_FILENAME, output_root
+        )
+    )
+    write_optimization_metadata(
+        with_provenance(
+            build_optimization_metadata(result, tdm.tickers, risk_free_rate_data),
+            computed_at,
+        ),
+        metadata_path,
+    )
+    print(f"Saved {metadata_path}")
+    # The two optimization files must agree before either is uploaded.
+    verify_optimization_files(plot_data_path, metadata_path)
+
+    # 4. Portfolio backtest
+    backtest_result = run_portfolio_backtest(
+        backtest_prices,
+        tb3m_df,
+        training_window_returns=bt_config.training_window_returns,
+        evaluation_days=bt_config.evaluation_window_length,
+        rebalance_interval=bt_config.rebalance_interval_sessions,
+        weight_cap_multiple=po_config.weight_cap_multiple,
+        expected_sessions=sessions_getter(backtest_prices.index[-1], backtest_sessions),
+    )
+    backtest_daily_path = ensure_parent_dir(
+        local_output_path(
+            PORTFOLIO_OPTIMIZATION, as_of, PORTFOLIO_BACKTEST_DAILY_FILENAME, output_root
+        )
+    )
+    write_backtest_daily(backtest_result, backtest_daily_path)
+    print(f"Saved {backtest_daily_path}")
+    backtest_metadata_path = ensure_parent_dir(
+        local_output_path(
+            PORTFOLIO_OPTIMIZATION,
+            as_of,
+            PORTFOLIO_BACKTEST_METADATA_FILENAME,
+            output_root,
+        )
+    )
+    write_backtest_metadata(
+        with_provenance(
+            build_backtest_metadata(
+                backtest_result,
+                tdm.tickers,
+                build_final_optimization(
+                    result, risk_free_rate_data, optimization_prices.index
+                ),
+            ),
+            computed_at,
+        ),
+        backtest_metadata_path,
+    )
+    print(f"Saved {backtest_metadata_path}")
+    verify_backtest_files(backtest_daily_path, backtest_metadata_path)
+    # The backtest's final optimization must be the optimization just written.
+    verify_final_optimization(backtest_metadata_path, metadata_path, plot_data_path)
+
+    # 5. Uploads, optimization metadata last (it marks the date as complete)
+    uploaded: list[str] = []
+    if not upload:
+        print("Skipping uploads (--no-upload).")
+    else:
+        for local_path, folder, filename in (
+            (forecasts_path, time_series_folder, ALL_FORECASTS_FILENAME),
+            (
+                forecasts_metadata_path,
+                time_series_folder,
+                ALL_FORECASTS_METADATA_FILENAME,
+            ),
+            (plot_data_path, portfolio_folder, OPTIMIZATION_PLOT_DATA_FILENAME),
+            (
+                backtest_daily_path,
+                portfolio_folder,
+                PORTFOLIO_BACKTEST_DAILY_FILENAME,
+            ),
+            (
+                backtest_metadata_path,
+                portfolio_folder,
+                PORTFOLIO_BACKTEST_METADATA_FILENAME,
+            ),
+            (metadata_path, portfolio_folder, OPTIMIZATION_METADATA_FILENAME),
+        ):
+            key = object_key(folder, as_of, filename)
+            uploader.upload_file(local_path, key)
+            uploaded.append(key)
+
+    return PipelineResult(
+        as_of=as_of,
+        forecasts_path=forecasts_path,
+        forecasts_metadata_path=forecasts_metadata_path,
+        plot_data_path=plot_data_path,
+        metadata_path=metadata_path,
+        backtest_daily_path=backtest_daily_path,
+        backtest_metadata_path=backtest_metadata_path,
+        trained_arima=trained_arima,
+        uploaded=tuple(uploaded),
+    )
