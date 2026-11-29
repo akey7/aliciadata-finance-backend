@@ -479,6 +479,55 @@ def test_cached_forecasts_with_other_scored_days_are_retrained(upload_env, deps)
         assert metrics["n_evaluated"] == 25
 
 
+def settings_path_of(result) -> str:
+    return os.path.join(
+        os.path.dirname(result.forecasts_path), "all_forecasts_settings.yml"
+    )
+
+
+def test_forecast_settings_are_saved_but_not_uploaded(upload_env, deps):
+    _, _, uploader, kwargs = deps
+    result = run_pipeline(**kwargs)
+    with open(settings_path_of(result)) as f:
+        saved = yaml.safe_load(f)
+    assert saved["training_window_returns"] == TRAINING_WINDOW_RETURNS
+    assert [v["symbol"] for v in saved["arimax"]["exogenous_variables"]] == list(
+        EXOGENOUS_SYMBOLS
+    )
+    assert all("settings" not in key for _, key in uploader.calls)
+    assert settings_path_of(result) not in [local for local, _ in uploader.calls]
+
+
+def test_cached_forecasts_with_other_training_window_are_retrained(upload_env, deps):
+    # A shorter training window keeps the scored days, and so the CSV's rows
+    # and dates; only the saved settings show the change.
+    _, _, _, kwargs = deps
+    first = run_pipeline(**kwargs)
+    shorter = TimeSeriesConfig(training_window_length=200, evaluation_window_length=20)
+    trainer = FakeTrainer(training_window_returns=shorter.training_window_returns)
+    second = run_pipeline(**{**kwargs, "ts_config": shorter, "trainer": trainer})
+    assert second.forecasts_path == first.forecasts_path  # Same date folder.
+    assert len(trainer.calls) == 1
+    assert second.trained_arima is True
+    meta = load_forecasts_metadata(second)
+    assert (
+        meta["forecast_window"]["training_window_returns"]
+        == shorter.training_window_returns
+    )
+
+
+def test_cached_forecasts_without_settings_file_are_retrained(upload_env, deps):
+    # A CSV cached before the settings file existed is retrained once.
+    _, trainer, _, kwargs = deps
+    first = run_pipeline(**kwargs)
+    os.remove(settings_path_of(first))
+    trainer.calls.clear()
+    second = run_pipeline(**kwargs)
+    assert len(trainer.calls) == 1
+    assert second.trained_arima is True
+    assert os.path.isfile(settings_path_of(second))
+
+
 def test_retrain_arima_ignores_cache(upload_env, deps):
     _, trainer, _, kwargs = deps
     first = run_pipeline(**kwargs)

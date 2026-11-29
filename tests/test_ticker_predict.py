@@ -9,9 +9,12 @@ process, so the default worker count is forced to 1 (no worker processes).
 In-memory only.
 """
 
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 
 from aliciadata_finance_backend.config import ExogenousVariable, TimeSeriesConfig
 from aliciadata_finance_backend.data.date_manager import DateManager, nyse_holidays
@@ -385,6 +388,207 @@ def test_unreadable_cache_is_retrained(tmp_path):
     assert ticker_predict.cached_forecasts_match(
         read_forecasts(path), prices, SHORT_WINDOW_RETURNS
     )
+
+
+# The forecasts cache's settings file: forecast_cache_settings(),
+# changed_forecast_settings(), and their use in load_or_train_forecasts()
+
+SPX = ExogenousVariable(symbol="I:SPX", source="massive", transform="log_return", lag=1)
+NDX = ExogenousVariable(symbol="I:NDX", source="massive", transform="log_return", lag=1)
+
+
+def cache_paths(tmp_path) -> tuple[str, str]:
+    return str(tmp_path / "all_forecasts.csv"), str(tmp_path / "all_forecasts_settings.yml")
+
+
+def test_forecast_cache_settings_records_window_orders_and_exogenous():
+    settings = ticker_predict.forecast_cache_settings(250, (SPX,))
+    orders = {
+        "p_values": list(range(ticker_predict.ARIMA_MAX_P)),
+        "q_values": list(range(ticker_predict.ARIMA_MAX_Q)),
+    }
+    assert settings == {
+        "training_window_returns": 250,
+        "arima": orders,
+        "arimax": {
+            **orders,
+            "exogenous_variables": [
+                {"symbol": "I:SPX", "source": "massive", "transform": "log_return", "lag": 1}
+            ],
+        },
+    }
+    assert ticker_predict.forecast_cache_settings(250)["arimax"] is None
+
+
+def test_forecast_cache_settings_survive_a_yaml_round_trip():
+    settings = ticker_predict.forecast_cache_settings(250, (SPX, NDX))
+    loaded = yaml.safe_load(yaml.safe_dump(settings))
+    assert ticker_predict.changed_forecast_settings(loaded, settings) == []
+
+
+def test_changed_forecast_settings_names_the_changed_keys():
+    current = ticker_predict.forecast_cache_settings(250, (SPX,))
+    assert ticker_predict.changed_forecast_settings(current, current) == []
+    assert ticker_predict.changed_forecast_settings(
+        ticker_predict.forecast_cache_settings(200, (SPX,)), current
+    ) == ["training_window_returns"]
+    assert ticker_predict.changed_forecast_settings(
+        ticker_predict.forecast_cache_settings(250, (NDX,)), current
+    ) == ["arimax"]
+    # A key only the saved settings have counts as changed too.
+    assert ticker_predict.changed_forecast_settings(
+        {**current, "extra": 1}, current
+    ) == ["extra"]
+    # Missing or unreadable settings: everything counts as changed.
+    assert ticker_predict.changed_forecast_settings(None, current) == sorted(current)
+    assert ticker_predict.changed_forecast_settings(["x"], current) == sorted(current)
+
+
+def test_cache_with_matching_settings_is_reused(tmp_path):
+    path, settings_path = cache_paths(tmp_path)
+    prices = nyse_prices("2026-04-02")
+    trainer = CountingWalkForward()
+    settings = ticker_predict.forecast_cache_settings(SHORT_WINDOW_RETURNS)
+    kwargs = dict(
+        trainer=trainer,
+        training_window_returns=SHORT_WINDOW_RETURNS,
+        settings=settings,
+        settings_path=settings_path,
+    )
+    assert ticker_predict.load_or_train_forecasts(prices, path, **kwargs) is True
+    with open(settings_path) as f:
+        assert yaml.safe_load(f) == settings
+    with open(path) as f:
+        written = f.read()
+    assert ticker_predict.load_or_train_forecasts(prices, path, **kwargs) is False
+    assert trainer.calls == 1
+    with open(path) as f:
+        assert f.read() == written
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        # The training window length: same rows and dates, so only the
+        # settings file shows the change.
+        ticker_predict.forecast_cache_settings(SHORT_WINDOW_RETURNS + 5),
+        # Exogenous variables added (a different one is tested below).
+        ticker_predict.forecast_cache_settings(SHORT_WINDOW_RETURNS, (SPX,)),
+    ],
+)
+def test_cache_with_other_settings_is_retrained(tmp_path, changed):
+    path, settings_path = cache_paths(tmp_path)
+    prices = nyse_prices("2026-04-02")
+    trainer = CountingWalkForward()
+    kwargs = dict(trainer=trainer, training_window_returns=SHORT_WINDOW_RETURNS)
+    original = ticker_predict.forecast_cache_settings(SHORT_WINDOW_RETURNS)
+    ticker_predict.load_or_train_forecasts(
+        prices, path, settings=original, settings_path=settings_path, **kwargs
+    )
+    assert (
+        ticker_predict.load_or_train_forecasts(
+            prices, path, settings=changed, settings_path=settings_path, **kwargs
+        )
+        is True
+    )
+    assert trainer.calls == 2
+    with open(settings_path) as f:
+        assert yaml.safe_load(f) == changed
+
+
+def test_cache_with_other_exogenous_variable_is_retrained(tmp_path):
+    path, settings_path = cache_paths(tmp_path)
+    prices = nyse_prices("2026-04-02")
+    trainer = CountingWalkForward()
+    kwargs = dict(trainer=trainer, training_window_returns=SHORT_WINDOW_RETURNS)
+    for variable, expected_calls in ((SPX, 1), (SPX, 1), (NDX, 2)):
+        settings = ticker_predict.forecast_cache_settings(
+            SHORT_WINDOW_RETURNS, (variable,)
+        )
+        ticker_predict.load_or_train_forecasts(
+            prices, path, settings=settings, settings_path=settings_path, **kwargs
+        )
+        assert trainer.calls == expected_calls
+
+
+@pytest.mark.parametrize("settings_text", [None, "{not: [valid yaml\n", "- a list\n"])
+def test_cache_without_readable_settings_is_retrained(tmp_path, settings_text):
+    # A CSV cached before settings files existed, or with a broken one.
+    path, settings_path = cache_paths(tmp_path)
+    prices = nyse_prices("2026-04-02")
+    trainer = CountingWalkForward()
+    settings = ticker_predict.forecast_cache_settings(SHORT_WINDOW_RETURNS)
+    ticker_predict.load_or_train_forecasts(
+        prices, path, trainer=trainer, training_window_returns=SHORT_WINDOW_RETURNS
+    )
+    if settings_text is not None:
+        with open(settings_path, "w") as f:
+            f.write(settings_text)
+    assert (
+        ticker_predict.load_or_train_forecasts(
+            prices,
+            path,
+            trainer=trainer,
+            training_window_returns=SHORT_WINDOW_RETURNS,
+            settings=settings,
+            settings_path=settings_path,
+        )
+        is True
+    )
+    assert trainer.calls == 2
+    with open(settings_path) as f:
+        assert yaml.safe_load(f) == settings
+
+
+class FailingWalkForward(ShortWindowWalkForward):
+    def train_arima_models(self, df, **kwargs):
+        raise RuntimeError("training failed")
+
+
+def test_failed_training_leaves_no_settings_file(tmp_path):
+    # Old settings must not survive next to a CSV they may not describe.
+    path, settings_path = cache_paths(tmp_path)
+    prices = nyse_prices("2026-04-02")
+    settings = ticker_predict.forecast_cache_settings(SHORT_WINDOW_RETURNS)
+    ticker_predict.load_or_train_forecasts(
+        prices,
+        path,
+        trainer=CountingWalkForward(),
+        training_window_returns=SHORT_WINDOW_RETURNS,
+        settings=settings,
+        settings_path=settings_path,
+    )
+    assert os.path.exists(settings_path)
+    with pytest.raises(RuntimeError):
+        ticker_predict.load_or_train_forecasts(
+            prices,
+            path,
+            retrain=True,
+            trainer=FailingWalkForward(),
+            training_window_returns=SHORT_WINDOW_RETURNS,
+            settings=settings,
+            settings_path=settings_path,
+        )
+    assert not os.path.exists(settings_path)
+
+
+def test_settings_and_settings_path_go_together(tmp_path):
+    path, settings_path = cache_paths(tmp_path)
+    prices = nyse_prices("2026-04-02")
+    kwargs = dict(
+        trainer=CountingWalkForward(), training_window_returns=SHORT_WINDOW_RETURNS
+    )
+    with pytest.raises(ValueError):
+        ticker_predict.load_or_train_forecasts(
+            prices, path, settings_path=settings_path, **kwargs
+        )
+    with pytest.raises(ValueError):
+        ticker_predict.load_or_train_forecasts(
+            prices,
+            path,
+            settings=ticker_predict.forecast_cache_settings(SHORT_WINDOW_RETURNS),
+            **kwargs,
+        )
 
 
 # ArimaModels.select_order (pure; no model fitting)

@@ -7,6 +7,7 @@ from functools import partial
 from typing import Protocol
 import numpy as np
 import pandas as pd
+import yaml
 from tqdm import tqdm
 from aliciadata_finance_backend.config import ExogenousVariable
 from aliciadata_finance_backend.data.date_manager import DateManager
@@ -508,9 +509,10 @@ def cached_forecasts_match(
 
     Dates are compared without their time of day. A change in the training
     window length alone cannot be detected this way, because the scored days
-    and so the rows stay the same; it still needs --retrain-arima. Neither
-    can a change in the exogenous variables (their symbols, transforms, or
-    lags), which also needs --retrain-arima.
+    and so the rows stay the same. Neither can a change in the exogenous
+    variables (their symbols, transforms, or lags). load_or_train_forecasts()
+    catches both by comparing the settings file saved with the cache (see
+    forecast_cache_settings()).
 
     Parameters
     ----------
@@ -554,6 +556,104 @@ def cached_forecasts_match(
     )
 
 
+def forecast_cache_settings(
+    training_window_returns: int,
+    exogenous_variables: tuple[ExogenousVariable, ...] = (),
+) -> dict:
+    """
+    The settings a forecasts table depends on that its rows and columns do
+    not show, as a plain dict of ints, strings, lists, and dicts (so it
+    survives a YAML round trip unchanged). Pure.
+
+    load_or_train_forecasts() saves it next to the forecasts CSV and reuses
+    the CSV only if the saved settings equal the current ones. It records:
+
+    - training_window_returns: daily log returns in each training window
+      (TimeSeriesConfig.training_window_returns);
+    - arima: the candidate orders (p_values, q_values);
+    - arimax: the candidate orders and the exogenous variables (symbol,
+      source, transform, lag, in configured order), or None when there are
+      no exogenous variables and so no ARIMAX.
+
+    A change to the code of the models that leaves these settings unchanged
+    is not recorded here and still needs --retrain-arima.
+
+    Parameters
+    ----------
+    training_window_returns : int
+        Daily log returns in each training window.
+
+    exogenous_variables : tuple[ExogenousVariable, ...], optional
+        The ARIMAX regressors. Defaults to none (ARIMA only).
+
+    Returns
+    -------
+    dict
+        The settings, keyed by the names above.
+    """
+    candidate_orders = {
+        "p_values": list(range(ARIMA_MAX_P)),
+        "q_values": list(range(ARIMA_MAX_Q)),
+    }
+    arimax = None
+    if exogenous_variables:
+        arimax = {
+            **candidate_orders,
+            "exogenous_variables": [
+                {
+                    "symbol": v.symbol,
+                    "source": v.source,
+                    "transform": v.transform,
+                    "lag": int(v.lag),
+                }
+                for v in exogenous_variables
+            ],
+        }
+    return {
+        "training_window_returns": int(training_window_returns),
+        "arima": dict(candidate_orders),
+        "arimax": arimax,
+    }
+
+
+def changed_forecast_settings(saved: object, current: dict) -> list[str]:
+    """
+    The top-level keys of current whose values differ in saved, sorted, or
+    every key of current if saved is not a dict (missing or unreadable). Keys
+    that only saved has also count as changed. Pure.
+
+    Parameters
+    ----------
+    saved : object
+        The settings read from a cache's settings file, or None.
+
+    current : dict
+        The current settings (forecast_cache_settings()).
+
+    Returns
+    -------
+    list[str]
+        The changed keys; empty if the settings are equal.
+    """
+    if not isinstance(saved, dict):
+        return sorted(current)
+    keys = set(saved) | set(current)
+    return sorted(key for key in keys if saved.get(key) != current.get(key))
+
+
+def _read_forecast_settings(path: str) -> dict | None:
+    """
+    The settings saved in the YAML file at path, or None if the file is
+    missing, cannot be read or parsed, or does not hold a mapping.
+    """
+    try:
+        with open(path) as f:
+            saved = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError):
+        return None
+    return saved if isinstance(saved, dict) else None
+
+
 def load_or_train_forecasts(
     window_df: pd.DataFrame,
     path: str,
@@ -563,18 +663,28 @@ def load_or_train_forecasts(
     training_window_returns: int,
     exogenous_df: pd.DataFrame | None = None,
     model_suffixes: tuple[str, ...] = (ARIMA_SUFFIX,),
+    settings: dict | None = None,
+    settings_path: str | None = None,
 ) -> bool:
     """
     Make sure the forecasts CSV for a run exists at path, training the
     models (ARIMA, and ARIMAX if the trainer has exogenous variables) only
-    when needed. The CSV at path is the cache: if it exists,
-    retrain is False, and it matches window_df (cached_forecasts_match()),
-    nothing is trained and the file is left as is. Otherwise the models are
-    trained on window_df and the CSV is (over)written in the format of
-    all_forecasts.csv in docs/INTERFACE_CONTRACT.md. A cached CSV that does
-    not match, for example one written with a different number of scored
-    days, or that cannot be read, is retrained instead of reused, with a
-    message saying so.
+    when needed. The CSV at path is the cache: if it exists, retrain is
+    False, it matches window_df (cached_forecasts_match()), and, when
+    settings are given, the settings saved at settings_path equal them
+    (changed_forecast_settings()), nothing is trained and both files are
+    left as is. Otherwise the models are trained on window_df and the CSV is
+    (over)written in the format of all_forecasts.csv in
+    docs/INTERFACE_CONTRACT.md. A cached CSV that does not match, for example
+    one written with a different number of scored days, a different training
+    window length, or other exogenous variables, or that cannot be read, or
+    whose settings file is missing or unreadable, is retrained instead of
+    reused, with a message saying so.
+
+    When training, the settings file is deleted before the models are
+    trained and written again only after the CSV is saved. A run that fails
+    in between therefore leaves no settings file, so the next run retrains
+    rather than trusting settings that may not describe the CSV.
 
     Parameters
     ----------
@@ -607,13 +717,33 @@ def load_or_train_forecasts(
         (ARIMA_SUFFIX, ARIMAX_SUFFIX) when the trainer trains ARIMAX, so a
         CSV written without ARIMAX is retrained.
 
+    settings : dict, optional
+        The current settings (forecast_cache_settings()). Give it together
+        with settings_path, or neither; without them the saved settings are
+        not checked, so a change in the training window length or the
+        exogenous variables alone goes undetected. The pipeline always
+        passes both.
+
+    settings_path : str, optional
+        Local path of the YAML settings file saved with the CSV
+        (ALL_FORECASTS_SETTINGS_FILENAME in storage/layout.py). It is never
+        uploaded.
+
     Returns
     -------
     bool
         True if models were trained and the CSV written, False if the cached
         CSV was reused.
+
+    Raises
+    ------
+    ValueError
+        If only one of settings and settings_path is given.
     """
+    if (settings is None) != (settings_path is None):
+        raise ValueError("Pass both settings and settings_path, or neither.")
     if os.path.exists(path) and not retrain:
+        reason = "do not match the current data and settings"
         try:
             cached = pd.read_csv(path, index_col="pred_date", parse_dates=True)
             matches = cached_forecasts_match(
@@ -621,14 +751,26 @@ def load_or_train_forecasts(
             )
         except (ValueError, KeyError, pd.errors.ParserError):
             matches = False
+        if matches and settings is not None:
+            saved = _read_forecast_settings(settings_path)
+            changed = changed_forecast_settings(saved, settings)
+            if saved is None:
+                matches = False
+                reason = f"have no readable settings file {settings_path}"
+            elif changed:
+                matches = False
+                reason = f"were trained with other settings ({', '.join(changed)})"
         if matches:
             print(f"Using cached forecasts {path}")
             return False
-        print(
-            f"Cached forecasts {path} do not match the current data and "
-            "settings; retraining."
-        )
+        print(f"Cached forecasts {path} {reason}; retraining.")
+    if settings_path is not None and os.path.exists(settings_path):
+        os.remove(settings_path)
     forecasts_df = trainer.train_arima_models(window_df, exogenous_df=exogenous_df)
     forecasts_df.to_csv(ensure_parent_dir(path), index=True)
     print(f"Saved {path}")
+    if settings_path is not None:
+        with open(ensure_parent_dir(settings_path), "w") as f:
+            yaml.safe_dump(settings, f, default_flow_style=False)
+        print(f"Saved {settings_path}")
     return True
