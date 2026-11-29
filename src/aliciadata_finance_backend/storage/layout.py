@@ -14,6 +14,11 @@ minus its "output/<kind>/" part equals the object key minus its "<folder>/"
 part, so the two layouts cannot drift apart. All functions here are pure
 except ensure_parent_dir().
 
+Next to each date's all_forecasts.csv, the pipeline also writes
+all_forecasts_settings.yml, which records the settings the cached forecasts
+were trained with (see ticker_predict.load_or_train_forecasts()). It is
+local only and never uploaded.
+
 A backfill (scripts/run_optimization_and_time_series.py --past-days) also
 writes one table of its runs, which is not uploaded:
 
@@ -35,6 +40,8 @@ OPTIMIZATION_METADATA_FILENAME = "optimization_metadata.yml"
 OPTIMIZATION_PLOT_DATA_FILENAME = "portfolio_optimization_plot_data.h5"
 ALL_FORECASTS_FILENAME = "all_forecasts.csv"
 ALL_FORECASTS_METADATA_FILENAME = "all_forecasts_metadata.yml"
+# Local only, never uploaded: the settings all_forecasts.csv was trained with.
+ALL_FORECASTS_SETTINGS_FILENAME = "all_forecasts_settings.yml"
 PORTFOLIO_BACKTEST_DAILY_FILENAME = "portfolio_backtest_daily.csv"
 PORTFOLIO_BACKTEST_METADATA_FILENAME = "portfolio_backtest_metadata.yml"
 

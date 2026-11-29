@@ -23,9 +23,11 @@ Order of operations:
    checked against the sessions the forecasts use (load_exogenous()).
 2. ARIMA and ARIMAX (regressed on the lagged exogenous variables): trained
    on the last TimeSeriesConfig.arima_window_sessions of that data, cached as
-   output/time_series/<as-of date>/all_forecasts.csv (a cached CSV whose rows
-   do not match the data and settings, or that has no ARIMAX forecasts, is
-   retrained). Metrics on those forecasts are written next to it as
+   output/time_series/<as-of date>/all_forecasts.csv, with the settings it
+   was trained with in all_forecasts_settings.yml next to it (local only). A
+   cached CSV whose rows do not match the data, that has no ARIMAX forecasts,
+   or whose saved settings differ from the current ones or are missing, is
+   retrained. Metrics on those forecasts are written next to it as
    all_forecasts_metadata.yml.
 3. Optimization: on the last PortfolioBacktestConfig.training_window_closes
    sessions, with the last DTB3 rate dated before the as-of date, written to
@@ -79,6 +81,7 @@ from aliciadata_finance_backend.forecasting.ticker_predict import (
     ARIMAX_SUFFIX,
     ArimaWalkForward,
     ForecastTrainer,
+    forecast_cache_settings,
     load_or_train_forecasts,
 )
 from aliciadata_finance_backend.forecasting.metrics import (
@@ -108,6 +111,7 @@ from aliciadata_finance_backend.optimization.workflow import (
 from aliciadata_finance_backend.storage.layout import (
     ALL_FORECASTS_FILENAME,
     ALL_FORECASTS_METADATA_FILENAME,
+    ALL_FORECASTS_SETTINGS_FILENAME,
     CONTRACT_VERSION,
     OPTIMIZATION_METADATA_FILENAME,
     OPTIMIZATION_PLOT_DATA_FILENAME,
@@ -435,9 +439,11 @@ def run_pipeline(
     retrain_arima : bool, optional
         If True, retrain ARIMA models even if the as-of date's forecasts CSV
         already exists, and overwrite it. Even when False, a cached CSV that
-        does not match the data and settings (see
-        ticker_predict.cached_forecasts_match()) is retrained; a change in the
-        training window length alone is not detected and needs this flag.
+        does not match the data (see ticker_predict.cached_forecasts_match())
+        or whose saved settings (the training window length, candidate
+        orders, and exogenous variables; see
+        ticker_predict.forecast_cache_settings()) differ or are missing is
+        retrained. Only a change to the models' code needs this flag.
 
     refresh_data : bool, optional
         If True, download prices again even if today's download is cached.
@@ -581,9 +587,13 @@ def run_pipeline(
     print(f"Results will be stored under {as_of}/")
 
     # 2. ARIMA and ARIMAX forecasts (cached per as-of date). A cached CSV
-    # without ARIMAX forecasts is retrained.
+    # without ARIMAX forecasts, or trained with other settings, is retrained.
+    # The settings file is local only; it is not in the upload list below.
     forecasts_path = local_output_path(
         TIME_SERIES, as_of, ALL_FORECASTS_FILENAME, output_root
+    )
+    forecasts_settings_path = local_output_path(
+        TIME_SERIES, as_of, ALL_FORECASTS_SETTINGS_FILENAME, output_root
     )
     if trainer is None:
         trainer = ArimaWalkForward(
@@ -599,6 +609,10 @@ def run_pipeline(
         training_window_returns=ts_config.training_window_returns,
         exogenous_df=exogenous_df,
         model_suffixes=(ARIMA_SUFFIX, ARIMAX_SUFFIX),
+        settings=forecast_cache_settings(
+            ts_config.training_window_returns, exogenous_variables
+        ),
+        settings_path=forecasts_settings_path,
     )
 
     # 2b. Forecast metrics, from the CSV exactly as written (also for cached

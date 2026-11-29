@@ -97,8 +97,11 @@ One run of `scripts/run_optimization_and_time_series.py` downloads prices, then 
  WRITES (local)                                                         UPLOAD
    output/time_series/<as-of>/
      ├── all_forecasts.csv                    ◄── load_or_train_forecasts()      [1]
-     │     (ARIMA and ARIMAX; reused if it matches the data and settings
-     │      and has ARIMAX columns, unless --retrain-arima)
+     │     (ARIMA and ARIMAX; reused if it matches the data, has ARIMAX
+     │      columns, and its saved settings match, unless --retrain-arima)
+     ├── all_forecasts_settings.yml           ◄── load_or_train_forecasts()      (local only)
+     │     (forecast_cache_settings(): training window, candidate orders,
+     │      exogenous variables; deleted before training, written after)
      └── all_forecasts_metadata.yml           ◄── write_forecast_metadata()      [2]
    output/portfolio_optimization/<as-of>/
      ├── portfolio_optimization_plot_data.h5  ◄── write_plot_data_h5()           [3]
@@ -109,7 +112,7 @@ One run of `scripts/run_optimization_and_time_series.py` downloads prices, then 
         │
         ▼
  UPLOAD   S3Uploader.upload_file(), to the bucket named by S3_BUCKET_NAME
-   output/time_series/<as-of>/*
+   output/time_series/<as-of>/*  (except all_forecasts_settings.yml)
        ─►  <S3_TIME_SERIES_FOLDER>/<as-of>/*
    output/portfolio_optimization/<as-of>/*
        ─►  <S3_PORTFOLIO_OPTIMIZATION_FOLDER>/<as-of>/*
@@ -168,9 +171,10 @@ The backend uses the following folders. You don't need to create them: the scrip
    output/portfolio_optimization/YYYY-MM-DD/portfolio_backtest_metadata.yml
    output/time_series/YYYY-MM-DD/all_forecasts.csv
    output/time_series/YYYY-MM-DD/all_forecasts_metadata.yml
+   output/time_series/YYYY-MM-DD/all_forecasts_settings.yml   (local only, not uploaded)
    ```
 
-   Re-running for the same date overwrites that date's files, except that ARIMA training is skipped when that date's `all_forecasts.csv` already exists (unless `--retrain-arima` is given). A run for a past date (`--as-of`, or each date of a `--past-days` backfill) writes that date's folder the same way. See `INTERFACE_CONTRACT.md` for the bucket layout the frontend reads.
+   `all_forecasts_settings.yml` records the settings that date's `all_forecasts.csv` was trained with: the training window length, the candidate ARIMA and ARIMAX orders, and the exogenous variables. It is the one file here that is not mirrored in the bucket. Re-running for the same date overwrites that date's files, except that ARIMA training is skipped when that date's `all_forecasts.csv` already exists, matches the data, and has a settings file equal to the current settings (unless `--retrain-arima` is given). A cached CSV without a settings file, such as one written before the file was added, is retrained once. A run for a past date (`--as-of`, or each date of a `--past-days` backfill) writes that date's folder the same way. See `INTERFACE_CONTRACT.md` for the bucket layout the frontend reads.
 
    A backfill also writes one table of its dates, which is not uploaded:
 
@@ -206,7 +210,7 @@ These modules are imported by the scripts and are not meant to be executed direc
 | `optimization/backtest.py`                  | Walk-forward backtest of the max Sharpe ratio portfolio against equal weights: the rebalance schedule, drifting holdings, wealth and metrics (cumulative return, CAGR, maximum drawdown, annualized volatility), a documented fallback for failed optimizations, the invariant checks (`InvariantError`), the `.csv` and `.yml` writers, and read-back checks that the two files agree and that `final_optimization` matches the optimization's files. | No |
 | `forecasting/arima_models.py`               | Trains ARIMA models on price data.                                                                                                                      | No                                   |
 | `forecasting/arimax_models.py`              | ARIMAX: lines the exogenous variables up with a training window, transformed and lagged (`build_arimax_window()`), and fits a regression with ARMA errors for every candidate order, including (0, 0), choosing the lowest BIC (`ArimaxModels`). | No |
-| `forecasting/ticker_predict.py`             | `ArimaWalkForward`: walk-forward ARIMA and ARIMAX training over rolling windows, in one worker pool; `load_or_train_forecasts` caches the result, and retrains a cached file whose rows do not match the data and settings, or that has no ARIMAX columns (`cached_forecasts_match`).                                      | No                                   |
+| `forecasting/ticker_predict.py`             | `ArimaWalkForward`: walk-forward ARIMA and ARIMAX training over rolling windows, in one worker pool; `load_or_train_forecasts` caches the result, and retrains a cached file whose rows do not match the data, that has no ARIMAX columns (`cached_forecasts_match`), or whose saved settings differ or are missing (`forecast_cache_settings`, `changed_forecast_settings`).                                      | No                                   |
 | `forecasting/metrics.py`                    | Accuracy of the ARIMA, ARIMAX, and naive forecasts over the configured number of most recent trading days (RMSE, MAE, MAPE, relative MAE, skill, directional accuracy; ARIMAX compared with both naive and ARIMA on the same days) for `all_forecasts_metadata.yml`. | No |
 | `memory_usage.py`                           | Peak resident set size of the main process and of the largest ARIMA worker, from the operating system's counters, and an upper bound for all processes together; printed by the entry script after a run. macOS and Linux only: on Windows nothing is measured. | No |
 | `pipeline.py`                               | Orchestrates one backend run, including downloading the exogenous variables with the tickers and checking them (`load_exogenous()`), and its uploads (`all_forecasts.csv`, `all_forecasts_metadata.yml`, `.h5`, the two backtest files, then `optimization_metadata.yml` last). | Yes                                  |
