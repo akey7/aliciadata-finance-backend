@@ -203,8 +203,8 @@ def prepare_backfill(
     4. The risk-free rate history, back to before the oldest date's first
        rebalance, the earliest optimization date of the whole backfill.
     5. The names of the tickers and the exogenous variables
-       (pipeline.load_ticker_names(), which fails if one cannot be
-       described). They are today's, so every backfilled date gets the same
+       (pipeline.load_ticker_names(), which warns about any it cannot
+       name fully). They are today's, so every backfilled date gets the same
        names.
 
     tdm and dm must name their caches by the same pinned day that the runs

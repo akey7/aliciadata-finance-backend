@@ -26,8 +26,9 @@ Order of operations:
    Massive.com's ticker details, cached per run date in
    input/ticker_information/, and written as
    output/portfolio_optimization/<as-of date>/ticker_names.yml
-   (load_ticker_names()); a symbol without a name, with an unknown type, or
-   with neither a type nor a market fails the run.
+   (load_ticker_names()); a symbol without a name is named by its symbol,
+   and one whose type cannot be described is named "<name> (unknown)", each
+   with a warning.
 2. ARIMA and ARIMAX (regressed on the lagged exogenous variables): trained
    on the last TimeSeriesConfig.arima_window_sessions of that data, cached as
    output/time_series/<as-of date>/all_forecasts.csv, with the settings it
@@ -86,6 +87,8 @@ from aliciadata_finance_backend.data.ticker_download_manager import (
 )
 from aliciadata_finance_backend.data.ticker_names import (
     build_ticker_names,
+    missing_names,
+    unknown_kinds,
     verify_ticker_names_file,
     write_ticker_names,
 )
@@ -335,9 +338,11 @@ def load_ticker_names(
     2. If the cache lacks one of them (for example, one added since it was
        written), it is downloaded again once.
     3. The names are built by data.ticker_names.build_ticker_names(), which
-       fails the run if a symbol has no name, has a type code that
-       TYPE_DESCRIPTIONS does not know, or has neither a type code nor a
-       market, or if a symbol is both a ticker and an exogenous variable.
+       fails the run if a symbol is both a ticker and an exogenous variable.
+    4. A symbol with no name is named by the symbol itself, and one whose
+       type code TYPE_DESCRIPTIONS does not know, or that has neither a type
+       code nor a market, is named "<name> (unknown)". A warning naming each
+       is printed (data.ticker_names.missing_names(), unknown_kinds()).
 
     Parameters
     ----------
@@ -374,7 +379,19 @@ def load_ticker_names(
         details = tdm.get_ticker_details(TICKER_DETAILS_FOLDER, symbols, use_cache=False)
     # Only the run's symbols: a cache written for a longer list is fine.
     details = {s: details[s] for s in symbols if s in details}
-    return build_ticker_names(details, tickers, tuple(exogenous_symbols))
+    names = build_ticker_names(details, tickers, tuple(exogenous_symbols))
+    for symbol in missing_names(details):
+        print(
+            f"Warning: Massive.com gave no name for {symbol}; its name is "
+            f"{names[symbol]!r}."
+        )
+    for symbol, (type_code, market) in unknown_kinds(details).items():
+        print(
+            f"Warning: {symbol} has type {type_code!r} and market {market!r}, "
+            f"which cannot be described; its name is {names[symbol]!r}. Add "
+            "the type to TYPE_DESCRIPTIONS in data/ticker_names.py."
+        )
+    return names
 
 
 # Environment variables holding the names of the two top-level folders inside

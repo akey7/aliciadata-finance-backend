@@ -11,9 +11,13 @@ import yaml
 
 from aliciadata_finance_backend.data.ticker_names import (
     TYPE_DESCRIPTIONS,
+    UNKNOWN_KIND,
     build_ticker_names,
+    describe_kind,
     format_ticker_name,
+    missing_names,
     ticker_names_yaml,
+    unknown_kinds,
     verify_ticker_names_file,
     write_ticker_names,
 )
@@ -44,9 +48,12 @@ def test_format_rejects_a_missing_name(name):
 
 
 @pytest.mark.parametrize("type_code", ["XYZ", "etf"])
-def test_format_rejects_an_unknown_type(type_code):
-    with pytest.raises(ValueError, match="Unknown Massive.com ticker type"):
-        format_ticker_name("Some Fund", type_code, "stocks")
+def test_format_names_an_unknown_type_unknown(type_code):
+    # The market is not used instead: the type exists but is not recognized.
+    assert format_ticker_name("Some Fund", type_code, "stocks") == (
+        "Some Fund (unknown)"
+    )
+    assert UNKNOWN_KIND == "unknown"
 
 
 def test_format_uses_the_market_as_given_when_there_is_no_type():
@@ -67,9 +74,24 @@ def test_format_prefers_the_type_over_the_market():
 
 
 @pytest.mark.parametrize("type_code, market", [("", ""), (None, None), ("", "  ")])
-def test_format_rejects_neither_type_nor_market(type_code, market):
-    with pytest.raises(ValueError, match="neither a ticker type nor a market"):
-        format_ticker_name("Some Index", type_code, market)
+def test_format_names_neither_type_nor_market_unknown(type_code, market):
+    assert format_ticker_name("Some Index", type_code, market) == (
+        "Some Index (unknown)"
+    )
+
+
+@pytest.mark.parametrize(
+    "type_code, market, kind",
+    [
+        ("ETF", "stocks", "Exchange-Traded Fund"),
+        ("", "indices", "indices"),
+        ("XYZ", "stocks", None),
+        ("", "", None),
+        (None, None, None),
+    ],
+)
+def test_describe_kind(type_code, market, kind):
+    assert describe_kind(type_code, market) == kind
 
 
 def test_every_description_is_a_non_empty_string():
@@ -124,16 +146,57 @@ def test_build_rejects_a_symbol_that_is_both_a_ticker_and_exogenous():
         build_ticker_names(DETAILS, TICKERS, ("VOO",))
 
 
-def test_build_names_the_symbol_with_bad_details():
-    details = {**DETAILS, "NVDA": ("NVIDIA Corp", "XYZ", "stocks")}
-    with pytest.raises(ValueError, match="Ticker NVDA: Unknown"):
-        build_ticker_names(details, TICKERS, EXOGENOUS)
+@pytest.mark.parametrize("name", ["", "   ", None])
+def test_build_uses_the_symbol_when_there_is_no_name(name):
+    details = {
+        **DETAILS,
+        "NVDA": (name, "CS", "stocks"),
+        "I:SPX": (name, "", "indices"),
+    }
+    names = build_ticker_names(details, TICKERS, EXOGENOUS)
+    assert names["NVDA"] == "NVDA (Common Stock)"
+    assert names["I:SPX"] == "I:SPX (indices)"
 
 
-def test_build_names_the_index_without_type_or_market():
-    details = {**DETAILS, "I:SPX": ("Standard & Poor's 500", "", "")}
-    with pytest.raises(ValueError, match="Ticker I:SPX: Massive.com gave neither"):
-        build_ticker_names(details, TICKERS, EXOGENOUS)
+def test_build_uses_the_symbol_and_unknown_when_both_are_missing():
+    details = {**DETAILS, "NVDA": (None, None, None)}
+    assert build_ticker_names(details, TICKERS, EXOGENOUS)["NVDA"] == (
+        "NVDA (unknown)"
+    )
+
+
+# missing_names
+
+
+def test_missing_names_lists_only_the_symbols_without_a_name():
+    details = {**DETAILS, "NVDA": ("", "CS", "stocks"), "QQQ": (None, "ETF", "stocks")}
+    assert missing_names(details) == ["NVDA", "QQQ"]
+    assert missing_names(DETAILS) == []
+
+
+def test_build_names_unknown_types_unknown_without_failing():
+    details = {
+        **DETAILS,
+        "NVDA": ("NVIDIA Corp", "XYZ", "stocks"),
+        "I:SPX": ("Standard & Poor's 500", "", ""),
+    }
+    names = build_ticker_names(details, TICKERS, EXOGENOUS)
+    assert names["NVDA"] == "NVIDIA Corp (unknown)"
+    assert names["I:SPX"] == "Standard & Poor's 500 (unknown)"
+    assert names["VOO"] == "Vanguard S&P 500 ETF (Exchange-Traded Fund)"
+
+
+# unknown_kinds
+
+
+def test_unknown_kinds_lists_only_the_symbols_named_unknown():
+    details = {
+        **DETAILS,
+        "NVDA": ("NVIDIA Corp", "XYZ", "stocks"),
+        "QQQ": ("Invesco QQQ Trust", None, None),
+    }
+    assert unknown_kinds(details) == {"NVDA": ("XYZ", "stocks"), "QQQ": (None, None)}
+    assert unknown_kinds(DETAILS) == {}
 
 
 # ticker_names_yaml, write_ticker_names, verify_ticker_names_file

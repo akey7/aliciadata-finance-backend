@@ -300,12 +300,12 @@ def test_prepare_with_refresh_downloads_the_ticker_details_without_the_cache():
     assert tdm.ticker_details_calls == [False]
 
 
-def test_prepare_fails_on_an_unknown_ticker_type():
+def test_prepare_goes_on_with_an_unknown_ticker_type(capsys):
     tdm = FakeTickerDownloadManager(
         make_long_prices(n_sessions=DOWNLOAD), ticker_type="XYZ"
     )
-    with pytest.raises(ValueError, match="Unknown Massive.com ticker type"):
-        prepare(tdm)
+    assert len(prepare(tdm)) == PAST_DAYS
+    assert "has type 'XYZ'" in capsys.readouterr().out
 
 
 # Completeness checks

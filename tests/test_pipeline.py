@@ -1386,30 +1386,66 @@ def test_ticker_details_cache_with_an_extra_symbol_is_used(deps):
     assert load_ticker_names_file(result) == TICKER_NAMES
 
 
-@pytest.mark.parametrize(
-    "details, message",
-    [
-        ({**TICKER_DETAILS, "GLD": ("SPDR Gold Trust", "XYZ", "stocks")}, "Unknown"),
-        ({**TICKER_DETAILS, "GLD": ("", "ETF", "stocks")}, "GLD"),
-        ({**TICKER_DETAILS, "GLD": (None, "ETF", "stocks")}, "GLD"),
-        ({**TICKER_DETAILS, "I:SPX": ("Standard & Poor's 500", "", "")}, "I:SPX"),
-        ({**TICKER_DETAILS, "I:SPX": ("", "", "indices")}, "I:SPX"),
-        ({s: d for s, d in TICKER_DETAILS.items() if s != "GLD"}, "missing"),
-        ({s: d for s, d in TICKER_DETAILS.items() if s != "I:SPX"}, "missing"),
-    ],
-)
-def test_bad_ticker_details_fail_before_any_output(
-    upload_env, deps, tmp_path, details, message
+@pytest.mark.parametrize("left_out", ["GLD", "I:SPX"])
+def test_a_symbol_without_details_fails_before_any_output(
+    upload_env, deps, tmp_path, left_out
 ):
     _, trainer, uploader, kwargs = deps
+    details = {s: d for s, d in TICKER_DETAILS.items() if s != left_out}
     kwargs["tdm"] = FakeTickerDownloadManager(
         make_long_prices(n_sessions=N_SESSIONS), ticker_details=details
     )
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="missing"):
         run_pipeline(**kwargs)
     assert trainer.calls == []
     assert uploader.calls == []
     assert not os.path.exists(tmp_path / "output")
+
+
+def test_types_that_cannot_be_described_are_unknown_and_the_run_goes_on(
+    upload_env, deps, capsys
+):
+    _, _, uploader, kwargs = deps
+    details = {
+        **TICKER_DETAILS,
+        "GLD": ("SPDR Gold Trust", "XYZ", "stocks"),
+        "I:SPX": ("Standard & Poor's 500", "", ""),
+    }
+    kwargs["tdm"] = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=N_SESSIONS), ticker_details=details
+    )
+    result = run_pipeline(**kwargs)
+    names = load_ticker_names_file(result)
+    assert names["GLD"] == "SPDR Gold Trust (unknown)"
+    assert names["I:SPX"] == "Standard & Poor's 500 (unknown)"
+    assert names["XBI"] == TICKER_NAMES["XBI"]
+    out = capsys.readouterr().out
+    assert "Warning: GLD has type 'XYZ'" in out
+    assert "Warning: I:SPX has type ''" in out
+    assert "Warning: XBI" not in out
+    assert uploader.calls[-1][1].endswith("optimization_metadata.yml")
+
+
+def test_missing_names_fall_back_to_the_symbol_and_the_run_goes_on(
+    upload_env, deps, capsys
+):
+    _, _, uploader, kwargs = deps
+    details = {
+        **TICKER_DETAILS,
+        "GLD": (None, "CS", "stocks"),
+        "I:SPX": ("", "", "indices"),
+    }
+    kwargs["tdm"] = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=N_SESSIONS), ticker_details=details
+    )
+    result = run_pipeline(**kwargs)
+    names = load_ticker_names_file(result)
+    assert names["GLD"] == "GLD (Common Stock)"
+    assert names["I:SPX"] == "I:SPX (indices)"
+    out = capsys.readouterr().out
+    assert "Warning: Massive.com gave no name for GLD" in out
+    assert "Warning: Massive.com gave no name for I:SPX" in out
+    assert uploader.calls[-1][1].endswith("optimization_metadata.yml")
 
 
 def test_ticker_names_are_uploaded_before_the_completion_marker(upload_env, deps):
