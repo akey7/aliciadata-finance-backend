@@ -1,7 +1,8 @@
 """
 One backend run: download (or load cached) prices, ARIMA forecasts (or load
 cached), forecast metrics, portfolio optimization, a walk-forward portfolio
-backtest, then upload all six frontend files.
+backtest, then upload all seven frontend files (the six results and the
+tickers' display names).
 
 The time series settings (training window, scored days), the portfolio
 optimization settings (weight cap, frontier points, random portfolios, seed),
@@ -21,6 +22,11 @@ Order of operations:
    index) are downloaded with the tickers over the same range, cached apart
    from them in input/exogenous/, cut off at the as-of date the same way, and
    checked against the sessions the forecasts use (load_exogenous()).
+   The tickers' names and types are fetched from Massive.com's ticker
+   details, cached per run date in input/ticker_information/, and written as
+   output/portfolio_optimization/<as-of date>/ticker_names.yml
+   (load_ticker_names()); a ticker without a name or with an unknown type
+   fails the run.
 2. ARIMA and ARIMAX (regressed on the lagged exogenous variables): trained
    on the last TimeSeriesConfig.arima_window_sessions of that data, cached as
    output/time_series/<as-of date>/all_forecasts.csv, with the settings it
@@ -44,7 +50,8 @@ Order of operations:
 5. Upload, only after every step above succeeded, to the one frontend bucket
    under <folder>/<as-of date>/: all_forecasts.csv, all_forecasts_metadata.yml,
    portfolio_optimization_plot_data.h5, portfolio_backtest_daily.csv,
-   portfolio_backtest_metadata.yml, then optimization_metadata.yml last, so
+   portfolio_backtest_metadata.yml, ticker_names.yml, then
+   optimization_metadata.yml last, so
    the metadata file marks a complete date (see docs/INTERFACE_CONTRACT.md).
 
 Network, S3, and model training are passed in as dependencies so the
@@ -75,6 +82,11 @@ from aliciadata_finance_backend.data.prices import (
 )
 from aliciadata_finance_backend.data.ticker_download_manager import (
     TickerDownloadManager,
+)
+from aliciadata_finance_backend.data.ticker_names import (
+    build_ticker_names,
+    verify_ticker_names_file,
+    write_ticker_names,
 )
 from aliciadata_finance_backend.forecasting.ticker_predict import (
     ARIMA_SUFFIX,
@@ -119,6 +131,7 @@ from aliciadata_finance_backend.storage.layout import (
     PORTFOLIO_BACKTEST_DAILY_FILENAME,
     PORTFOLIO_BACKTEST_METADATA_FILENAME,
     PORTFOLIO_OPTIMIZATION,
+    TICKER_NAMES_FILENAME,
     TIME_SERIES,
     as_of_date_str,
     ensure_parent_dir,
@@ -300,6 +313,53 @@ def load_exogenous(
     return exogenous_df
 
 
+# The cache of the tickers' Massive.com details (name and type), from which
+# ticker_names.yml is built.
+TICKER_DETAILS_FOLDER = os.path.join("input", "ticker_information")
+
+
+def load_ticker_names(
+    tdm: TickerDownloadManager, *, refresh_data: bool
+) -> dict[str, str]:
+    """
+    Get the display name of every ticker of a run, for ticker_names.yml.
+
+    1. Today's cached ticker details in TICKER_DETAILS_FOLDER, or a new
+       download (TickerDownloadManager.get_ticker_details()).
+    2. If the cache lacks one of tdm.tickers (for example, one added since
+       it was written), it is downloaded again once.
+    3. The names are built by data.ticker_names.build_ticker_names(), which
+       fails the run if a ticker has no name, or a type code that
+       TYPE_DESCRIPTIONS does not know.
+
+    Parameters
+    ----------
+    tdm : TickerDownloadManager
+        Downloads and caches the details; its tickers are the run's.
+
+    refresh_data : bool
+        If True, download even if today's file is cached.
+
+    Returns
+    -------
+    dict[str, str]
+        Ticker symbol to display name, one key per ticker.
+
+    Raises
+    ------
+    ValueError
+        As raised by build_ticker_names().
+    """
+    tickers = list(tdm.tickers)
+    details = tdm.get_ticker_details(TICKER_DETAILS_FOLDER, use_cache=not refresh_data)
+    if not refresh_data and any(t not in details for t in tickers):
+        print("Cached ticker details do not cover every ticker; downloading again.")
+        details = tdm.get_ticker_details(TICKER_DETAILS_FOLDER, use_cache=False)
+    # Only the run's tickers: a cache written for a longer list is fine.
+    details = {t: details[t] for t in tickers if t in details}
+    return build_ticker_names(details, tickers)
+
+
 # Environment variables holding the names of the two top-level folders inside
 # the one frontend S3 bucket. Dev and production share the bucket and differ only
 # in these folder names.
@@ -332,6 +392,7 @@ class PipelineResult:
     metadata_path: str
     backtest_daily_path: str
     backtest_metadata_path: str
+    ticker_names_path: str
     trained_arima: bool
     uploaded: tuple[str, ...]
 
@@ -446,7 +507,8 @@ def run_pipeline(
         retrained. Only a change to the models' code needs this flag.
 
     refresh_data : bool, optional
-        If True, download prices again even if today's download is cached.
+        If True, download prices (and the exogenous variables and ticker
+        details) again even if today's download is cached.
         Even when False, a cached download with fewer than
         required_sessions() sessions up to the as-of date (e.g. one written
         before the ARIMA window grew, or too short for a past as_of_date) is
@@ -583,8 +645,19 @@ def run_pipeline(
         as_of_date=as_of_date,
         sessions=arima_window_df.index,
     )
+    # 1c. Ticker names, fetched before the long steps below so a failure
+    # stops the run early.
+    ticker_names = load_ticker_names(tdm, refresh_data=refresh_data)
     as_of = as_of_date_str(wide_df.index)
     print(f"Results will be stored under {as_of}/")
+    ticker_names_path = ensure_parent_dir(
+        local_output_path(
+            PORTFOLIO_OPTIMIZATION, as_of, TICKER_NAMES_FILENAME, output_root
+        )
+    )
+    write_ticker_names(ticker_names, ticker_names_path)
+    verify_ticker_names_file(ticker_names_path, ticker_names)
+    print(f"Saved {ticker_names_path}")
 
     # 2. ARIMA and ARIMAX forecasts (cached per as-of date). A cached CSV
     # without ARIMAX forecasts, or trained with other settings, is retrained.
@@ -745,6 +818,7 @@ def run_pipeline(
                 portfolio_folder,
                 PORTFOLIO_BACKTEST_METADATA_FILENAME,
             ),
+            (ticker_names_path, portfolio_folder, TICKER_NAMES_FILENAME),
             (metadata_path, portfolio_folder, OPTIMIZATION_METADATA_FILENAME),
         ):
             key = object_key(folder, as_of, filename)
@@ -759,6 +833,7 @@ def run_pipeline(
         metadata_path=metadata_path,
         backtest_daily_path=backtest_daily_path,
         backtest_metadata_path=backtest_metadata_path,
+        ticker_names_path=ticker_names_path,
         trained_arima=trained_arima,
         uploaded=tuple(uploaded),
     )

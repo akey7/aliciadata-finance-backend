@@ -127,8 +127,9 @@ def parse_args() -> argparse.Namespace:
         "--refresh-data",
         action="store_true",
         help=(
-            "Download prices again even if today's download is cached. With "
-            "--past-days, applies to the backfill's one download."
+            "Download prices (and the exogenous variables and ticker details) "
+            "again even if today's download is cached. With --past-days, "
+            "applies to the backfill's one download."
         ),
     )
     parser.add_argument(

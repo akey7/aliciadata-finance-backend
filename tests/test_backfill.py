@@ -86,12 +86,16 @@ class FakeTickerDownloadManager:
         long_df: pd.DataFrame,
         cached_df: pd.DataFrame | None = None,
         exogenous_symbols: tuple[str, ...] = EXOGENOUS_SYMBOLS,
+        ticker_type: str = "ETF",
     ):
         self.long_df = long_df
         self.cached_df = cached_df
         self.exogenous_symbols = exogenous_symbols
+        self.ticker_type = ticker_type
+        self.tickers = list(SYNTHETIC_TICKERS)
         self.calls: list[dict] = []
         self.exogenous_calls: list[dict] = []
+        self.ticker_details_calls: list[bool] = []
 
     def get_latest_tickers(self, days_in_past=40, use_cache=True):
         self.calls.append({"days_in_past": days_in_past, "use_cache": use_cache})
@@ -112,6 +116,10 @@ class FakeTickerDownloadManager:
             for i, date in enumerate(dates)
         ]
         return pd.DataFrame(rows), "start", "end"
+
+    def get_ticker_details(self, folder_name, use_cache=True):
+        self.ticker_details_calls.append(use_cache)
+        return {t: (f"{t} Fund", self.ticker_type) for t in self.tickers}
 
 
 class RecordingRiskFree:
@@ -271,6 +279,26 @@ def test_prepare_fails_early_when_an_exogenous_variable_is_missing():
     with pytest.raises(ValueError, match="I:SPX has no value on any"):
         prepare(tdm, risk_free)
     assert risk_free.calls == []
+
+
+def test_prepare_downloads_the_ticker_details_once():
+    tdm = FakeTickerDownloadManager(make_long_prices(n_sessions=DOWNLOAD))
+    prepare(tdm)
+    assert tdm.ticker_details_calls == [True]
+
+
+def test_prepare_with_refresh_downloads_the_ticker_details_without_the_cache():
+    tdm = FakeTickerDownloadManager(make_long_prices(n_sessions=DOWNLOAD))
+    prepare(tdm, refresh_data=True)
+    assert tdm.ticker_details_calls == [False]
+
+
+def test_prepare_fails_on_an_unknown_ticker_type():
+    tdm = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=DOWNLOAD), ticker_type="XYZ"
+    )
+    with pytest.raises(ValueError, match="Unknown Massive.com ticker type"):
+        prepare(tdm)
 
 
 # Completeness checks
