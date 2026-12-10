@@ -43,10 +43,33 @@ def test_format_rejects_a_missing_name(name):
         format_ticker_name(name, "ETF")
 
 
-@pytest.mark.parametrize("type_code", ["", None, "XYZ", "etf"])
+@pytest.mark.parametrize("type_code", ["XYZ", "etf"])
 def test_format_rejects_an_unknown_type(type_code):
     with pytest.raises(ValueError, match="Unknown Massive.com ticker type"):
-        format_ticker_name("Some Fund", type_code)
+        format_ticker_name("Some Fund", type_code, "stocks")
+
+
+def test_format_uses_the_market_as_given_when_there_is_no_type():
+    # Indices have no type code; the market is used exactly as Massive.com
+    # gives it.
+    assert format_ticker_name("Standard & Poor's 500", "", "indices") == (
+        "Standard & Poor's 500 (indices)"
+    )
+    assert format_ticker_name("Standard & Poor's 500", None, " indices ") == (
+        "Standard & Poor's 500 (indices)"
+    )
+
+
+def test_format_prefers_the_type_over_the_market():
+    assert format_ticker_name("NVIDIA Corp", "CS", "stocks") == (
+        "NVIDIA Corp (Common Stock)"
+    )
+
+
+@pytest.mark.parametrize("type_code, market", [("", ""), (None, None), ("", "  ")])
+def test_format_rejects_neither_type_nor_market(type_code, market):
+    with pytest.raises(ValueError, match="neither a ticker type nor a market"):
+        format_ticker_name("Some Index", type_code, market)
 
 
 def test_every_description_is_a_non_empty_string():
@@ -59,32 +82,58 @@ def test_every_description_is_a_non_empty_string():
 # build_ticker_names
 
 DETAILS = {
-    "VOO": ("Vanguard S&P 500 ETF", "ETF"),
-    "NVDA": ("NVIDIA Corp", "CS"),
+    "VOO": ("Vanguard S&P 500 ETF", "ETF", "stocks"),
+    "NVDA": ("NVIDIA Corp", "CS", "stocks"),
+    "I:SPX": ("Standard & Poor's 500", "", "indices"),
 }
+TICKERS = ["VOO", "NVDA"]
+EXOGENOUS = ("I:SPX",)
 
 
-def test_build_names_every_ticker():
-    assert build_ticker_names(DETAILS, ["VOO", "NVDA"]) == {
+def test_build_names_every_ticker_and_exogenous_variable():
+    assert build_ticker_names(DETAILS, TICKERS, EXOGENOUS) == {
         "VOO": "Vanguard S&P 500 ETF (Exchange-Traded Fund)",
         "NVDA": "NVIDIA Corp (Common Stock)",
+        "I:SPX": "Standard & Poor's 500 (indices)",
     }
+
+
+def test_build_without_exogenous_variables_names_the_tickers_only():
+    details = {t: DETAILS[t] for t in TICKERS}
+    assert set(build_ticker_names(details, TICKERS)) == set(TICKERS)
 
 
 def test_build_rejects_a_missing_ticker():
     with pytest.raises(ValueError, match=r"missing \['GLD'\]"):
-        build_ticker_names(DETAILS, ["VOO", "NVDA", "GLD"])
+        build_ticker_names(DETAILS, TICKERS + ["GLD"], EXOGENOUS)
 
 
-def test_build_rejects_an_unexpected_ticker():
-    with pytest.raises(ValueError, match=r"unexpected \['NVDA'\]"):
-        build_ticker_names(DETAILS, ["VOO"])
+def test_build_rejects_a_missing_exogenous_variable():
+    details = {t: DETAILS[t] for t in TICKERS}
+    with pytest.raises(ValueError, match=r"missing \['I:SPX'\]"):
+        build_ticker_names(details, TICKERS, EXOGENOUS)
 
 
-def test_build_names_the_ticker_with_bad_details():
-    details = {**DETAILS, "NVDA": ("NVIDIA Corp", "XYZ")}
+def test_build_rejects_an_unexpected_symbol():
+    with pytest.raises(ValueError, match=r"unexpected \['I:SPX'\]"):
+        build_ticker_names(DETAILS, TICKERS)
+
+
+def test_build_rejects_a_symbol_that_is_both_a_ticker_and_exogenous():
+    with pytest.raises(ValueError, match=r"\['VOO'\] are both"):
+        build_ticker_names(DETAILS, TICKERS, ("VOO",))
+
+
+def test_build_names_the_symbol_with_bad_details():
+    details = {**DETAILS, "NVDA": ("NVIDIA Corp", "XYZ", "stocks")}
     with pytest.raises(ValueError, match="Ticker NVDA: Unknown"):
-        build_ticker_names(details, ["VOO", "NVDA"])
+        build_ticker_names(details, TICKERS, EXOGENOUS)
+
+
+def test_build_names_the_index_without_type_or_market():
+    details = {**DETAILS, "I:SPX": ("Standard & Poor's 500", "", "")}
+    with pytest.raises(ValueError, match="Ticker I:SPX: Massive.com gave neither"):
+        build_ticker_names(details, TICKERS, EXOGENOUS)
 
 
 # ticker_names_yaml, write_ticker_names, verify_ticker_names_file
@@ -95,11 +144,13 @@ def test_yaml_is_a_sorted_flat_map_one_line_per_ticker():
         "VOO": "Vanguard S&P 500 ETF (Exchange-Traded Fund)",
         "NVDA": "NVIDIA Corp (Common Stock)",
         "XBI": "A" * 120 + " (Exchange-Traded Fund)",  # Longer than YAML's default line width.
+        "I:SPX": "Standard & Poor's 500 (indices)",  # A colon in the key.
     }
     text = ticker_names_yaml(names)
-    lines = text.splitlines()
-    assert [line.split(":", 1)[0] for line in lines] == ["NVDA", "VOO", "XBI"]
-    assert yaml.safe_load(text) == names
+    loaded = yaml.safe_load(text)
+    assert loaded == names
+    assert list(loaded) == ["I:SPX", "NVDA", "VOO", "XBI"]  # Sorted, in file order.
+    assert len(text.splitlines()) == len(names)  # One line each.
 
 
 @pytest.mark.parametrize(
@@ -115,6 +166,12 @@ def test_yaml_is_a_sorted_flat_map_one_line_per_ticker():
 )
 def test_yaml_round_trips_awkward_names_as_strings(name):
     assert yaml.safe_load(ticker_names_yaml({"T": name})) == {"T": name}
+
+
+@pytest.mark.parametrize("symbol", ["I:SPX", "I:NDX", "BRK.B"])
+def test_yaml_round_trips_symbols_as_keys(symbol):
+    names = {symbol: "Some Name (indices)"}
+    assert yaml.safe_load(ticker_names_yaml(names)) == names
 
 
 def test_write_then_verify(tmp_path):

@@ -1,20 +1,27 @@
 """
-Display names of the tickers, written to ticker_names.yml in each portfolio
+Display names of the tickers and of the exogenous variables (such as the
+S&P 500 index, I:SPX), written to ticker_names.yml in each portfolio
 optimization date folder (see docs/INTERFACE_CONTRACT.md).
 
-Each name is built from two fields of Massive.com's ticker details
-(/v3/reference/tickers/<ticker>, downloaded by
-TickerDownloadManager.get_ticker_details()): the asset's name and its type
-code, written as "<name> (<type description>)", for example
-"Vanguard S&P 500 ETF (Exchange-Traded Fund)" or "NVIDIA Corp (Common Stock)".
-The type code
-is replaced by a readable description from TYPE_DESCRIPTIONS; a code not in
-it fails the run, so an unfamiliar code is never uploaded as is.
+Each name is built from fields of Massive.com's ticker details
+(/v3/reference/tickers/<symbol>, downloaded by
+TickerDownloadManager.get_ticker_details()), written as
+"<name> (<kind>)":
 
-The file is a flat map, ticker symbol (uppercase, as everywhere outside
-all_forecasts_metadata.yml) to name, with keys sorted. Unlike the metadata
-files, it has no computed_at or contract_version keys, which would mix with
-the ticker keys.
+- When the details have a type code (stocks and funds do), <kind> is its
+  readable description from TYPE_DESCRIPTIONS, for example
+  "Vanguard S&P 500 ETF (Exchange-Traded Fund)" or
+  "NVIDIA Corp (Common Stock)". A code not in TYPE_DESCRIPTIONS fails the
+  run, so an unfamiliar code is never uploaded as is.
+- When they have none (indices do not), <kind> is the "market" field exactly
+  as Massive.com gives it, for example "Standard & Poor's 500 (indices)".
+- With neither, the run fails.
+
+The file is a flat map, symbol to name, with keys sorted: one key per
+ticker (uppercase, as everywhere outside all_forecasts_metadata.yml) and one
+per exogenous variable (its symbol as configured, e.g. I:SPX). Unlike the
+metadata files, it has no computed_at or contract_version keys, which would
+mix with the symbols.
 
 Everything here is pure except write_ticker_names() and
 verify_ticker_names_file(), which write and read one file.
@@ -43,9 +50,15 @@ TYPE_DESCRIPTIONS: dict[str, str] = {
 }
 
 
-def format_ticker_name(name: str, type_code: str) -> str:
+def _non_empty(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def format_ticker_name(
+    name: str | None, type_code: str | None, market: str | None = None
+) -> str:
     """
-    Return the display name "<name> (<type description>)". Pure function.
+    Return the display name "<name> (<kind>)". Pure function.
 
     Parameters
     ----------
@@ -53,77 +66,108 @@ def format_ticker_name(name: str, type_code: str) -> str:
         The asset's name from Massive.com, e.g. "Vanguard S&P 500 ETF".
         Surrounding whitespace is removed.
 
-    type_code : str
-        Its Massive.com type code, e.g. "ETF" or "CS".
+    type_code : str or None
+        Its Massive.com type code, e.g. "ETF" or "CS". Empty or None when the
+        details have none, as for indices.
+
+    market : str or None, optional
+        Its Massive.com market, e.g. "stocks" or "indices". Used, as given
+        (surrounding whitespace removed), only when type_code is empty.
 
     Returns
     -------
     str
-        For example "Vanguard S&P 500 ETF (Exchange-Traded Fund)".
+        For example "Vanguard S&P 500 ETF (Exchange-Traded Fund)", or
+        "Standard & Poor's 500 (indices)" for an index.
 
     Raises
     ------
     ValueError
-        If name is empty, or type_code is not in TYPE_DESCRIPTIONS.
+        If name is empty; if type_code is given but not in
+        TYPE_DESCRIPTIONS; or if type_code and market are both empty.
     """
-    if not isinstance(name, str) or not name.strip():
+    if not _non_empty(name):
         raise ValueError(f"The asset name must be a non-empty string, got {name!r}")
-    if type_code not in TYPE_DESCRIPTIONS:
+    if _non_empty(type_code):
+        if type_code not in TYPE_DESCRIPTIONS:
+            raise ValueError(
+                f"Unknown Massive.com ticker type {type_code!r}; add it to "
+                "TYPE_DESCRIPTIONS in data/ticker_names.py."
+            )
+        kind = TYPE_DESCRIPTIONS[type_code]
+    elif _non_empty(market):
+        kind = market.strip()
+    else:
         raise ValueError(
-            f"Unknown Massive.com ticker type {type_code!r}; add it to "
-            "TYPE_DESCRIPTIONS in data/ticker_names.py."
+            "Massive.com gave neither a ticker type nor a market, so the "
+            "name cannot be described."
         )
-    return f"{name.strip()} ({TYPE_DESCRIPTIONS[type_code]})"
+    return f"{name.strip()} ({kind})"
 
 
 def build_ticker_names(
-    details: dict[str, tuple[str | None, str | None]], tickers: list[str]
+    details: dict[str, tuple[str | None, str | None, str | None]],
+    tickers: list[str],
+    exogenous_symbols: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """
-    Return the display name of every ticker, checking that there is exactly
-    one for each. Pure function.
+    Return the display name of every ticker and exogenous variable, checking
+    that there is exactly one for each. Pure function.
 
     Parameters
     ----------
-    details : dict[str, tuple[str or None, str or None]]
-        Ticker symbol to its (name, type code) from Massive.com.
+    details : dict[str, tuple[str or None, str or None, str or None]]
+        Symbol to its (name, type code, market) from Massive.com.
 
     tickers : list[str]
         The run's tickers.
 
+    exogenous_symbols : tuple[str, ...], optional
+        The exogenous variables' symbols (ModelingConfig.exogenous_symbols).
+
     Returns
     -------
     dict[str, str]
-        Ticker symbol to format_ticker_name(), one key per ticker.
+        Symbol to format_ticker_name(), one key per ticker and per exogenous
+        variable.
 
     Raises
     ------
     ValueError
-        If a ticker has no details, details has a ticker not in tickers, or
-        a name or type code is missing or unknown (naming the ticker).
+        If a symbol is both a ticker and an exogenous variable; if a symbol
+        has no details, or details has a symbol that is neither; or if a
+        name, type code, or market is missing or unknown (naming the symbol).
     """
-    missing = [t for t in tickers if t not in details]
-    extra = sorted(set(details) - set(tickers))
+    both = sorted(set(tickers) & set(exogenous_symbols))
+    if both:
+        raise ValueError(
+            f"Symbols {both} are both tickers and exogenous variables; each "
+            "needs one name."
+        )
+    symbols = list(tickers) + list(exogenous_symbols)
+    missing = [s for s in symbols if s not in details]
+    extra = sorted(set(details) - set(symbols))
     if missing or extra:
         raise ValueError(
-            f"Ticker details must cover exactly the run's tickers; missing "
-            f"{missing}, unexpected {extra}."
+            "Ticker details must cover exactly the run's tickers and exogenous "
+            f"variables; missing {missing}, unexpected {extra}."
         )
     names = {}
-    for ticker in tickers:
-        name, type_code = details[ticker]
+    for symbol in symbols:
+        name, type_code, market = details[symbol]
         try:
-            names[ticker] = format_ticker_name(name, type_code)
+            names[symbol] = format_ticker_name(name, type_code, market)
         except ValueError as e:
-            raise ValueError(f"Ticker {ticker}: {e}") from e
+            raise ValueError(f"Ticker {symbol}: {e}") from e
     return names
 
 
 def ticker_names_yaml(names: dict[str, str]) -> str:
     """
     Render ticker_names.yml: a flat map in block style, keys sorted, one
-    line per ticker (long names are not wrapped), UTF-8 characters kept as
-    is. Values that YAML would otherwise misread are quoted. Pure function.
+    line per symbol (long names are not wrapped), UTF-8 characters kept as
+    is. Keys (such as I:SPX) and values that YAML would otherwise misread are
+    quoted. Pure function.
     """
     return yaml.safe_dump(
         names,

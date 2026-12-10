@@ -202,9 +202,10 @@ def prepare_backfill(
        them), cached apart from the prices.
     4. The risk-free rate history, back to before the oldest date's first
        rebalance, the earliest optimization date of the whole backfill.
-    5. The tickers' names and types (pipeline.load_ticker_names(), which
-       fails if a ticker has no name or an unknown type). They are today's,
-       so every backfilled date gets the same names.
+    5. The names of the tickers and the exogenous variables
+       (pipeline.load_ticker_names(), which fails if one cannot be
+       described). They are today's, so every backfilled date gets the same
+       names.
 
     tdm and dm must name their caches by the same pinned day that the runs
     will use (see DateManager(today=...)).
@@ -276,7 +277,7 @@ def prepare_backfill(
     dates = backfill_dates(wide_df.index, past_days)
     oldest_prices = sessions_through(wide_df, dates[0])
     risk_free_history_getter(dm, first_rebalance_date(oldest_prices, bt_config))
-    load_ticker_names(tdm, refresh_data=refresh_data)
+    load_ticker_names(tdm, exogenous_symbols, refresh_data=refresh_data)
     print(
         f"Backfilling {len(dates)} date(s), {dates[0]:%Y-%m-%d} to "
         f"{dates[-1]:%Y-%m-%d}, from prices, exogenous variables, "

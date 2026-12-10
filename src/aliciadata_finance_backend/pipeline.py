@@ -22,11 +22,12 @@ Order of operations:
    index) are downloaded with the tickers over the same range, cached apart
    from them in input/exogenous/, cut off at the as-of date the same way, and
    checked against the sessions the forecasts use (load_exogenous()).
-   The tickers' names and types are fetched from Massive.com's ticker
-   details, cached per run date in input/ticker_information/, and written as
+   The names of the tickers and the exogenous variables are fetched from
+   Massive.com's ticker details, cached per run date in
+   input/ticker_information/, and written as
    output/portfolio_optimization/<as-of date>/ticker_names.yml
-   (load_ticker_names()); a ticker without a name or with an unknown type
-   fails the run.
+   (load_ticker_names()); a symbol without a name, with an unknown type, or
+   with neither a type nor a market fails the run.
 2. ARIMA and ARIMAX (regressed on the lagged exogenous variables): trained
    on the last TimeSeriesConfig.arima_window_sessions of that data, cached as
    output/time_series/<as-of date>/all_forecasts.csv, with the settings it
@@ -313,29 +314,38 @@ def load_exogenous(
     return exogenous_df
 
 
-# The cache of the tickers' Massive.com details (name and type), from which
-# ticker_names.yml is built.
+# The cache of the Massive.com details (name, type, and market) of the
+# tickers and exogenous variables, from which ticker_names.yml is built.
 TICKER_DETAILS_FOLDER = os.path.join("input", "ticker_information")
 
 
 def load_ticker_names(
-    tdm: TickerDownloadManager, *, refresh_data: bool
+    tdm: TickerDownloadManager,
+    exogenous_symbols: tuple[str, ...],
+    *,
+    refresh_data: bool,
 ) -> dict[str, str]:
     """
-    Get the display name of every ticker of a run, for ticker_names.yml.
+    Get the display name of every ticker and exogenous variable of a run,
+    for ticker_names.yml.
 
-    1. Today's cached ticker details in TICKER_DETAILS_FOLDER, or a new
-       download (TickerDownloadManager.get_ticker_details()).
-    2. If the cache lacks one of tdm.tickers (for example, one added since
-       it was written), it is downloaded again once.
+    1. Today's cached details in TICKER_DETAILS_FOLDER, or a new download of
+       the tickers and exogenous variables
+       (TickerDownloadManager.get_ticker_details()).
+    2. If the cache lacks one of them (for example, one added since it was
+       written), it is downloaded again once.
     3. The names are built by data.ticker_names.build_ticker_names(), which
-       fails the run if a ticker has no name, or a type code that
-       TYPE_DESCRIPTIONS does not know.
+       fails the run if a symbol has no name, has a type code that
+       TYPE_DESCRIPTIONS does not know, or has neither a type code nor a
+       market, or if a symbol is both a ticker and an exogenous variable.
 
     Parameters
     ----------
     tdm : TickerDownloadManager
         Downloads and caches the details; its tickers are the run's.
+
+    exogenous_symbols : tuple[str, ...]
+        The exogenous variables' symbols (ModelingConfig.exogenous_symbols).
 
     refresh_data : bool
         If True, download even if today's file is cached.
@@ -343,7 +353,8 @@ def load_ticker_names(
     Returns
     -------
     dict[str, str]
-        Ticker symbol to display name, one key per ticker.
+        Symbol to display name, one key per ticker and per exogenous
+        variable.
 
     Raises
     ------
@@ -351,13 +362,19 @@ def load_ticker_names(
         As raised by build_ticker_names().
     """
     tickers = list(tdm.tickers)
-    details = tdm.get_ticker_details(TICKER_DETAILS_FOLDER, use_cache=not refresh_data)
-    if not refresh_data and any(t not in details for t in tickers):
-        print("Cached ticker details do not cover every ticker; downloading again.")
-        details = tdm.get_ticker_details(TICKER_DETAILS_FOLDER, use_cache=False)
-    # Only the run's tickers: a cache written for a longer list is fine.
-    details = {t: details[t] for t in tickers if t in details}
-    return build_ticker_names(details, tickers)
+    symbols = tickers + [s for s in exogenous_symbols if s not in tickers]
+    details = tdm.get_ticker_details(
+        TICKER_DETAILS_FOLDER, symbols, use_cache=not refresh_data
+    )
+    if not refresh_data and any(s not in details for s in symbols):
+        print(
+            "Cached ticker details do not cover every ticker and exogenous "
+            "variable; downloading again."
+        )
+        details = tdm.get_ticker_details(TICKER_DETAILS_FOLDER, symbols, use_cache=False)
+    # Only the run's symbols: a cache written for a longer list is fine.
+    details = {s: details[s] for s in symbols if s in details}
+    return build_ticker_names(details, tickers, tuple(exogenous_symbols))
 
 
 # Environment variables holding the names of the two top-level folders inside
@@ -647,7 +664,11 @@ def run_pipeline(
     )
     # 1c. Ticker names, fetched before the long steps below so a failure
     # stops the run early.
-    ticker_names = load_ticker_names(tdm, refresh_data=refresh_data)
+    ticker_names = load_ticker_names(
+        tdm,
+        tuple(v.symbol for v in exogenous_variables),
+        refresh_data=refresh_data,
+    )
     as_of = as_of_date_str(wide_df.index)
     print(f"Results will be stored under {as_of}/")
     ticker_names_path = ensure_parent_dir(

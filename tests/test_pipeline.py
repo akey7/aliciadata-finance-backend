@@ -147,27 +147,34 @@ class FakeTickerDownloadManager:
             return self.cached_exogenous_df, "start", "end"
         return self.exogenous_df, "start", "end"
 
-    def get_ticker_details(self, folder_name, use_cache=True):
+    def get_ticker_details(self, folder_name, symbols=None, use_cache=True):
         self.ticker_details_calls.append(
-            {"folder_name": folder_name, "use_cache": use_cache}
+            {
+                "folder_name": folder_name,
+                "symbols": list(symbols) if symbols is not None else None,
+                "use_cache": use_cache,
+            }
         )
         if use_cache and self.cached_ticker_details is not None:
             return dict(self.cached_ticker_details)
         return dict(self.ticker_details)
 
 
-# Massive.com details (name, type code) of the synthetic tickers, and the
-# names ticker_names.yml must hold for them. GLD is given type CS only to
-# exercise the type mapping.
+# Massive.com details (name, type code, market) of the synthetic tickers and
+# the exogenous variable, and the names ticker_names.yml must hold for them.
+# GLD is given type CS only to exercise the type mapping; I:SPX, like a real
+# index, has no type, so its market is used.
 TICKER_DETAILS = {
-    "XBI": ("SPDR S&P Biotech ETF", "ETF"),
-    "QQQ": ("Invesco QQQ Trust, Series 1", "ETF"),
-    "GLD": ("SPDR Gold Trust", "CS"),
+    "XBI": ("SPDR S&P Biotech ETF", "ETF", "stocks"),
+    "QQQ": ("Invesco QQQ Trust, Series 1", "ETF", "stocks"),
+    "GLD": ("SPDR Gold Trust", "CS", "stocks"),
+    "I:SPX": ("Standard & Poor's 500", "", "indices"),
 }
 TICKER_NAMES = {
     "XBI": "SPDR S&P Biotech ETF (Exchange-Traded Fund)",
     "QQQ": "Invesco QQQ Trust, Series 1 (Exchange-Traded Fund)",
     "GLD": "SPDR Gold Trust (Common Stock)",
+    "I:SPX": "Standard & Poor's 500 (indices)",
 }
 
 
@@ -1296,13 +1303,17 @@ def test_forecasts_metadata_scores_arimax_against_naive_and_arima(upload_env, de
 
 # Ticker names (contract v56)
 
+ALL_SYMBOLS = list(SYNTHETIC_TICKERS) + list(EXOGENOUS_SYMBOLS)
+
 
 def load_ticker_names_file(result) -> dict:
     with open(result.ticker_names_path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
-def test_ticker_names_file_is_a_flat_map_of_every_ticker(upload_env, deps):
+def test_ticker_names_file_names_every_ticker_and_exogenous_variable(
+    upload_env, deps
+):
     _, _, _, kwargs = deps
     result = run_pipeline(**kwargs)
     assert load_ticker_names_file(result) == TICKER_NAMES
@@ -1315,25 +1326,30 @@ def test_ticker_names_file_is_a_flat_map_of_every_ticker(upload_env, deps):
 
 
 def test_ticker_names_have_no_provenance_keys(deps):
-    # A flat map: computed_at and contract_version would mix with the tickers.
+    # A flat map: computed_at and contract_version would mix with the symbols.
     _, _, _, kwargs = deps
     names = load_ticker_names_file(run_pipeline(upload=False, **kwargs))
-    assert set(names) == set(SYNTHETIC_TICKERS)
+    assert set(names) == set(ALL_SYMBOLS)
 
 
-def test_ticker_names_file_keeps_its_keys_sorted(deps):
+def test_ticker_names_file_keeps_its_keys_sorted_one_line_each(deps):
     _, _, _, kwargs = deps
     result = run_pipeline(upload=False, **kwargs)
     with open(result.ticker_names_path, encoding="utf-8") as f:
-        keys = [line.split(":", 1)[0] for line in f.read().splitlines()]
-    assert keys == sorted(SYNTHETIC_TICKERS)
+        text = f.read()
+    assert list(yaml.safe_load(text)) == sorted(ALL_SYMBOLS)
+    assert len(text.splitlines()) == len(ALL_SYMBOLS)
 
 
-def test_ticker_details_are_cached_in_their_own_folder(deps):
+def test_ticker_details_of_tickers_and_exogenous_are_cached_together(deps):
     tdm, _, _, kwargs = deps
     run_pipeline(upload=False, **kwargs)
     assert tdm.ticker_details_calls == [
-        {"folder_name": TICKER_DETAILS_FOLDER, "use_cache": True}
+        {
+            "folder_name": TICKER_DETAILS_FOLDER,
+            "symbols": ALL_SYMBOLS,
+            "use_cache": True,
+        }
     ]
     assert TICKER_DETAILS_FOLDER == os.path.join("input", "ticker_information")
 
@@ -1344,9 +1360,10 @@ def test_refresh_downloads_the_ticker_details_too(deps):
     assert [call["use_cache"] for call in tdm.ticker_details_calls] == [False]
 
 
-def test_ticker_details_cache_without_a_ticker_is_downloaded_again(deps):
+@pytest.mark.parametrize("left_out", ["GLD", "I:SPX"])
+def test_ticker_details_cache_without_a_symbol_is_downloaded_again(deps, left_out):
     _, _, _, kwargs = deps
-    cached = {t: d for t, d in TICKER_DETAILS.items() if t != "GLD"}
+    cached = {s: d for s, d in TICKER_DETAILS.items() if s != left_out}
     tdm = FakeTickerDownloadManager(
         make_long_prices(n_sessions=N_SESSIONS), cached_ticker_details=cached
     )
@@ -1356,10 +1373,10 @@ def test_ticker_details_cache_without_a_ticker_is_downloaded_again(deps):
     assert load_ticker_names_file(result) == TICKER_NAMES
 
 
-def test_ticker_details_cache_with_an_extra_ticker_is_used(deps):
-    # A cache written for a longer ticker list still covers the run's tickers.
+def test_ticker_details_cache_with_an_extra_symbol_is_used(deps):
+    # A cache written for a longer list still covers the run's symbols.
     _, _, _, kwargs = deps
-    cached = {**TICKER_DETAILS, "VOO": ("Vanguard S&P 500 ETF", "ETF")}
+    cached = {**TICKER_DETAILS, "VOO": ("Vanguard S&P 500 ETF", "ETF", "stocks")}
     tdm = FakeTickerDownloadManager(
         make_long_prices(n_sessions=N_SESSIONS), cached_ticker_details=cached
     )
@@ -1372,10 +1389,13 @@ def test_ticker_details_cache_with_an_extra_ticker_is_used(deps):
 @pytest.mark.parametrize(
     "details, message",
     [
-        ({**TICKER_DETAILS, "GLD": ("SPDR Gold Trust", "XYZ")}, "Unknown"),
-        ({**TICKER_DETAILS, "GLD": ("", "ETF")}, "GLD"),
-        ({**TICKER_DETAILS, "GLD": (None, "ETF")}, "GLD"),
-        ({t: d for t, d in TICKER_DETAILS.items() if t != "GLD"}, "missing"),
+        ({**TICKER_DETAILS, "GLD": ("SPDR Gold Trust", "XYZ", "stocks")}, "Unknown"),
+        ({**TICKER_DETAILS, "GLD": ("", "ETF", "stocks")}, "GLD"),
+        ({**TICKER_DETAILS, "GLD": (None, "ETF", "stocks")}, "GLD"),
+        ({**TICKER_DETAILS, "I:SPX": ("Standard & Poor's 500", "", "")}, "I:SPX"),
+        ({**TICKER_DETAILS, "I:SPX": ("", "", "indices")}, "I:SPX"),
+        ({s: d for s, d in TICKER_DETAILS.items() if s != "GLD"}, "missing"),
+        ({s: d for s, d in TICKER_DETAILS.items() if s != "I:SPX"}, "missing"),
     ],
 )
 def test_bad_ticker_details_fail_before_any_output(

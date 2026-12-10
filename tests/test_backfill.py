@@ -117,9 +117,13 @@ class FakeTickerDownloadManager:
         ]
         return pd.DataFrame(rows), "start", "end"
 
-    def get_ticker_details(self, folder_name, use_cache=True):
+    def get_ticker_details(self, folder_name, symbols=None, use_cache=True):
         self.ticker_details_calls.append(use_cache)
-        return {t: (f"{t} Fund", self.ticker_type) for t in self.tickers}
+        self.ticker_details_symbols = list(symbols)
+        names = {t: (f"{t} Fund", self.ticker_type, "stocks") for t in self.tickers}
+        for symbol in self.exogenous_symbols:
+            names[symbol] = (f"{symbol} Index", "", "indices")
+        return names
 
 
 class RecordingRiskFree:
@@ -285,6 +289,9 @@ def test_prepare_downloads_the_ticker_details_once():
     tdm = FakeTickerDownloadManager(make_long_prices(n_sessions=DOWNLOAD))
     prepare(tdm)
     assert tdm.ticker_details_calls == [True]
+    assert tdm.ticker_details_symbols == list(SYNTHETIC_TICKERS) + list(
+        EXOGENOUS_SYMBOLS
+    )
 
 
 def test_prepare_with_refresh_downloads_the_ticker_details_without_the_cache():

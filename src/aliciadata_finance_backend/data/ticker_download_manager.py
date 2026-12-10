@@ -199,55 +199,73 @@ class TickerDownloadManager:
         )
         return self._latest(list(symbols), filename, days_in_past, use_cache)
 
-    def download_ticker_details(self, tickers: list[str]) -> pd.DataFrame:
+    # Columns of the ticker details cache (see get_ticker_details()).
+    TICKER_DETAILS_COLUMNS = ["ticker", "name", "type", "market"]
+
+    def download_ticker_details(self, symbols: list[str]) -> pd.DataFrame:
         """
-        Gets each ticker's name and type code from Massive.com's ticker
-        details (/v3/reference/tickers/<ticker>), one call per ticker, for
-        the ticker as it is today (no point-in-time date is requested).
+        Gets each symbol's name, type code, and market from Massive.com's
+        ticker details (/v3/reference/tickers/<symbol>), one call per symbol,
+        as it is today (no point-in-time date is requested). Works for
+        tickers and for indices (e.g. I:SPX), which have no type code.
 
         Parameters
         ----------
-        tickers : list[str]
-            Ticker symbols.
+        symbols : list[str]
+            Ticker or index symbols.
 
         Returns
         -------
         pd.DataFrame
-            One row per ticker, in the given order, with columns "ticker",
-            "name", and "type" (Massive.com's type code, such as "ETF" or
-            "CS"). A field Massive.com leaves out is an empty string.
+            One row per symbol, in the given order, with columns "ticker"
+            (the symbol), "name", "type" (Massive.com's type code, such as
+            "ETF" or "CS"), and "market" (such as "stocks" or "indices"). A
+            field Massive.com leaves out is an empty string.
         """
         rows = []
-        for ticker in tickers:
-            details = self.massive_client.get_ticker_details(ticker)
+        for symbol in symbols:
+            details = self.massive_client.get_ticker_details(symbol)
             rows.append(
                 {
-                    "ticker": ticker,
+                    "ticker": symbol,
                     "name": details.name or "",
                     "type": details.type or "",
+                    "market": details.market or "",
                 }
             )
-            print(f"{ticker} details: {details.name!r}, type {details.type!r}.")
-        return pd.DataFrame(rows, columns=["ticker", "name", "type"])
+            print(
+                f"{symbol} details: {details.name!r}, type {details.type!r}, "
+                f"market {details.market!r}."
+            )
+        return pd.DataFrame(rows, columns=self.TICKER_DETAILS_COLUMNS)
 
     def get_ticker_details(
-        self, folder_name: str, use_cache: bool = True
-    ) -> dict[str, tuple[str, str]]:
+        self,
+        folder_name: str,
+        symbols: list[str] | None = None,
+        use_cache: bool = True,
+    ) -> dict[str, tuple[str, str, str]]:
         """
-        Retrieve the name and type code of each of self.tickers (see
+        Retrieve the name, type code, and market of each symbol (see
         download_ticker_details()), for ticker_names.yml.
 
         They are cached in folder_name (normally input/ticker_information/),
         in a file named "Ticker details YYYY-MM-DD.csv" using today's date
         (see DateManager's today), like the price downloads. The cache holds
         Massive.com's fields as returned, not the formatted names, so a
-        change to the formatting needs no new download. The folder is created
-        when the file is written.
+        change to the formatting needs no new download. A cache file without
+        every column of TICKER_DETAILS_COLUMNS (one written before the market
+        was recorded) is not used. The folder is created when the file is
+        written.
 
         Parameters
         ----------
         folder_name : str
             Folder of the cache file.
+
+        symbols : list[str], optional
+            The symbols to download: the tickers and the exogenous variables.
+            Defaults to self.tickers.
 
         use_cache : bool
             If True and today's cache file exists, read it instead of calling
@@ -255,24 +273,30 @@ class TickerDownloadManager:
 
         Returns
         -------
-        dict[str, tuple[str, str]]
-            Ticker symbol to (name, type code), for every ticker in the file
-            read or downloaded. The cache can lack a ticker added since it
+        dict[str, tuple[str, str, str]]
+            Symbol to (name, type code, market), for every symbol in the file
+            read or downloaded. The cache can lack a symbol added since it
             was written; the caller checks.
         """
+        symbols = list(self.tickers) if symbols is None else list(symbols)
         filename = os.path.join(
             folder_name, f"Ticker details {self.dm.get_today_date()}.csv"
         )
+        df = None
         if use_cache and os.path.exists(filename):
             # Read every field as text, so that a name such as "NA" or
             # "None" is not turned into a missing value.
-            df = pd.read_csv(filename, dtype=str, keep_default_na=False)
-        else:
-            df = self.download_ticker_details(list(self.tickers))
+            cached = pd.read_csv(filename, dtype=str, keep_default_na=False)
+            if all(c in cached.columns for c in self.TICKER_DETAILS_COLUMNS):
+                df = cached
+        if df is None:
+            df = self.download_ticker_details(symbols)
             df.to_csv(ensure_parent_dir(filename), index=False)
         return {
-            ticker: (name, type_code)
-            for ticker, name, type_code in zip(df["ticker"], df["name"], df["type"])
+            symbol: (name, type_code, market)
+            for symbol, name, type_code, market in zip(
+                df["ticker"], df["name"], df["type"], df["market"]
+            )
         }
 
     def _latest(

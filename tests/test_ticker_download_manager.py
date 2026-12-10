@@ -113,58 +113,88 @@ def test_exogenous_download_without_the_cache_overwrites_it(tmp_path):
     assert calls["count"] == 2
 
 
-# Ticker details (names and types)
+# Ticker details (names, types, and markets)
 
 
-def make_manager_with_details(folder: str, details: dict[str, tuple[str, str]]):
-    """A manager whose ticker details download returns details; counts calls."""
+def make_manager_with_details(
+    folder: str, details: dict[str, tuple[str, str, str]]
+):
+    """A manager whose ticker details download returns details; records calls."""
     tdm, calls = make_manager(folder)
     calls["details"] = []
 
-    def fake_download_ticker_details(tickers):
-        calls["details"].append(list(tickers))
+    def fake_download_ticker_details(symbols):
+        calls["details"].append(list(symbols))
         return pd.DataFrame(
-            [{"ticker": t, "name": details[t][0], "type": details[t][1]} for t in tickers],
-            columns=["ticker", "name", "type"],
+            [
+                {"ticker": s, "name": details[s][0], "type": details[s][1], "market": details[s][2]}
+                for s in symbols
+            ],
+            columns=TickerDownloadManager.TICKER_DETAILS_COLUMNS,
         )
 
     tdm.download_ticker_details = fake_download_ticker_details
     return tdm, calls
 
 
-DETAILS = {"XBI": ("SPDR S&P Biotech ETF", "ETF"), "QQQ": ("NA", "ETF")}
+DETAILS = {
+    "XBI": ("SPDR S&P Biotech ETF", "ETF", "stocks"),
+    "QQQ": ("NA", "ETF", "stocks"),
+    "I:SPX": ("Standard & Poor's 500", "", "indices"),
+}
+SYMBOLS = ["XBI", "QQQ", "I:SPX"]
 
 
 def test_get_ticker_details_downloads_and_caches_in_a_new_folder(tmp_path):
     folder = str(tmp_path / "input" / "ticker_information")
     tdm, calls = make_manager_with_details(folder, DETAILS)
-    details = tdm.get_ticker_details(folder)
+    details = tdm.get_ticker_details(folder, SYMBOLS)
     assert details == DETAILS
-    assert calls["details"] == [["XBI", "QQQ"]]
+    assert calls["details"] == [SYMBOLS]
     assert os.path.isfile(os.path.join(folder, f"Ticker details {TODAY}.csv"))
 
 
-def test_get_ticker_details_reads_todays_cache_as_text(tmp_path):
-    # A name such as "NA" must come back as text, not a missing value.
+def test_get_ticker_details_defaults_to_the_tickers(tmp_path):
     folder = str(tmp_path / "input" / "ticker_information")
     tdm, calls = make_manager_with_details(folder, DETAILS)
     tdm.get_ticker_details(folder)
-    assert tdm.get_ticker_details(folder) == DETAILS
+    assert calls["details"] == [["XBI", "QQQ"]]
+
+
+def test_get_ticker_details_reads_todays_cache_as_text(tmp_path):
+    # A name such as "NA", and an empty type, must come back as text.
+    folder = str(tmp_path / "input" / "ticker_information")
+    tdm, calls = make_manager_with_details(folder, DETAILS)
+    tdm.get_ticker_details(folder, SYMBOLS)
+    assert tdm.get_ticker_details(folder, SYMBOLS) == DETAILS
     assert len(calls["details"]) == 1
 
 
 def test_get_ticker_details_without_cache_downloads_again(tmp_path):
     folder = str(tmp_path / "input" / "ticker_information")
     tdm, calls = make_manager_with_details(folder, DETAILS)
-    tdm.get_ticker_details(folder)
-    tdm.get_ticker_details(folder, use_cache=False)
+    tdm.get_ticker_details(folder, SYMBOLS)
+    tdm.get_ticker_details(folder, SYMBOLS, use_cache=False)
     assert len(calls["details"]) == 2
 
 
+def test_get_ticker_details_ignores_a_cache_without_the_market(tmp_path):
+    # Today's cache written before the market was recorded.
+    folder = tmp_path / "input" / "ticker_information"
+    folder.mkdir(parents=True)
+    pd.DataFrame(
+        [{"ticker": "XBI", "name": "SPDR S&P Biotech ETF", "type": "ETF"}]
+    ).to_csv(folder / f"Ticker details {TODAY}.csv", index=False)
+    tdm, calls = make_manager_with_details(str(folder), DETAILS)
+    assert tdm.get_ticker_details(str(folder), SYMBOLS) == DETAILS
+    assert calls["details"] == [SYMBOLS]
+
+
 class FakeDetails:
-    def __init__(self, name, type_):
+    def __init__(self, name, type_, market):
         self.name = name
         self.type = type_
+        self.market = market
 
 
 class FakeMassiveClient:
@@ -177,17 +207,19 @@ class FakeMassiveClient:
         return self.details[ticker]
 
 
-def test_download_ticker_details_keeps_name_and_type_per_ticker():
+def test_download_ticker_details_keeps_name_type_and_market_per_symbol():
     tdm = TickerDownloadManager.__new__(TickerDownloadManager)
     tdm.massive_client = FakeMassiveClient(
         {
-            "VOO": FakeDetails("Vanguard S&P 500 ETF", "ETF"),
-            "NVDA": FakeDetails(None, None),
+            "VOO": FakeDetails("Vanguard S&P 500 ETF", "ETF", "stocks"),
+            "I:SPX": FakeDetails("Standard & Poor's 500", None, "indices"),
+            "NVDA": FakeDetails(None, None, None),
         }
     )
-    df = tdm.download_ticker_details(["VOO", "NVDA"])
-    assert tdm.massive_client.requested == ["VOO", "NVDA"]
+    df = tdm.download_ticker_details(["VOO", "I:SPX", "NVDA"])
+    assert tdm.massive_client.requested == ["VOO", "I:SPX", "NVDA"]
     assert df.to_dict("records") == [
-        {"ticker": "VOO", "name": "Vanguard S&P 500 ETF", "type": "ETF"},
-        {"ticker": "NVDA", "name": "", "type": ""},
+        {"ticker": "VOO", "name": "Vanguard S&P 500 ETF", "type": "ETF", "market": "stocks"},
+        {"ticker": "I:SPX", "name": "Standard & Poor's 500", "type": "", "market": "indices"},
+        {"ticker": "NVDA", "name": "", "type": "", "market": ""},
     ]
