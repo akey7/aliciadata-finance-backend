@@ -21,9 +21,9 @@ from aliciadata_finance_backend.data.ticker_names import (
 # format_ticker_name
 
 
-def test_format_keeps_etf_as_an_abbreviation():
+def test_format_spells_out_etf():
     assert format_ticker_name("Vanguard S&P 500 ETF", "ETF") == (
-        "Vanguard S&P 500 ETF (ETF)"
+        "Vanguard S&P 500 ETF (Exchange-Traded Fund)"
     )
 
 
@@ -66,7 +66,7 @@ DETAILS = {
 
 def test_build_names_every_ticker():
     assert build_ticker_names(DETAILS, ["VOO", "NVDA"]) == {
-        "VOO": "Vanguard S&P 500 ETF (ETF)",
+        "VOO": "Vanguard S&P 500 ETF (Exchange-Traded Fund)",
         "NVDA": "NVIDIA Corp (Common Stock)",
     }
 
@@ -92,9 +92,9 @@ def test_build_names_the_ticker_with_bad_details():
 
 def test_yaml_is_a_sorted_flat_map_one_line_per_ticker():
     names = {
-        "VOO": "Vanguard S&P 500 ETF (ETF)",
+        "VOO": "Vanguard S&P 500 ETF (Exchange-Traded Fund)",
         "NVDA": "NVIDIA Corp (Common Stock)",
-        "XBI": "A" * 120 + " (ETF)",  # Longer than YAML's default line width.
+        "XBI": "A" * 120 + " (Exchange-Traded Fund)",  # Longer than YAML's default line width.
     }
     text = ticker_names_yaml(names)
     lines = text.splitlines()
@@ -118,16 +118,16 @@ def test_yaml_round_trips_awkward_names_as_strings(name):
 
 
 def test_write_then_verify(tmp_path):
-    names = {"VOO": "Vanguard S&P 500 ETF (ETF)"}
+    names = {"VOO": "Vanguard S&P 500 ETF (Exchange-Traded Fund)"}
     path = str(tmp_path / "ticker_names.yml")
     write_ticker_names(names, path)
     verify_ticker_names_file(path, names)
     with open(path, encoding="utf-8") as f:
-        assert f.read() == "VOO: Vanguard S&P 500 ETF (ETF)\n"
+        assert f.read() == "VOO: Vanguard S&P 500 ETF (Exchange-Traded Fund)\n"
 
 
 def test_verify_rejects_a_file_that_differs(tmp_path):
     path = str(tmp_path / "ticker_names.yml")
-    write_ticker_names({"VOO": "Vanguard S&P 500 ETF (ETF)"}, path)
+    write_ticker_names({"VOO": "Vanguard S&P 500 ETF (Exchange-Traded Fund)"}, path)
     with pytest.raises(ValueError, match="does not read back"):
-        verify_ticker_names_file(path, {"VOO": "Something else (ETF)"})
+        verify_ticker_names_file(path, {"VOO": "Something else (Exchange-Traded Fund)"})

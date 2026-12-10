@@ -165,8 +165,8 @@ TICKER_DETAILS = {
     "GLD": ("SPDR Gold Trust", "CS"),
 }
 TICKER_NAMES = {
-    "XBI": "SPDR S&P Biotech ETF (ETF)",
-    "QQQ": "Invesco QQQ Trust, Series 1 (ETF)",
+    "XBI": "SPDR S&P Biotech ETF (Exchange-Traded Fund)",
+    "QQQ": "Invesco QQQ Trust, Series 1 (Exchange-Traded Fund)",
     "GLD": "SPDR Gold Trust (Common Stock)",
 }
 

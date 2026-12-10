@@ -6,7 +6,8 @@ Each name is built from two fields of Massive.com's ticker details
 (/v3/reference/tickers/<ticker>, downloaded by
 TickerDownloadManager.get_ticker_details()): the asset's name and its type
 code, written as "<name> (<type description>)", for example
-"Vanguard S&P 500 ETF (ETF)" or "NVIDIA Corp (Common Stock)". The type code
+"Vanguard S&P 500 ETF (Exchange-Traded Fund)" or "NVIDIA Corp (Common Stock)".
+The type code
 is replaced by a readable description from TYPE_DESCRIPTIONS; a code not in
 it fails the run, so an unfamiliar code is never uploaded as is.
 
@@ -22,16 +23,15 @@ verify_ticker_names_file(), which write and read one file.
 import yaml
 
 # Massive.com ticker type codes (the "type" field of ticker details, listed
-# by /v3/reference/tickers/types) and the description shown in a name. ETF
-# stays an abbreviation, since it is more familiar than its expansion. Add a
-# code here when a ticker of a new type joins the portfolio; until then, the
-# run fails naming it.
+# by /v3/reference/tickers/types) and the description shown in a name, each
+# spelled out in full. Add a code here when a ticker of a new type joins the
+# portfolio; until then, the run fails naming it.
 TYPE_DESCRIPTIONS: dict[str, str] = {
     "CS": "Common Stock",
     "OS": "Ordinary Shares",
     "PFD": "Preferred Stock",
     "ADRC": "American Depositary Receipt",
-    "ETF": "ETF",
+    "ETF": "Exchange-Traded Fund",
     "ETN": "Exchange-Traded Note",
     "ETV": "Exchange-Traded Vehicle",
     "ETS": "Single-Security ETF",
@@ -59,7 +59,7 @@ def format_ticker_name(name: str, type_code: str) -> str:
     Returns
     -------
     str
-        For example "Vanguard S&P 500 ETF (ETF)".
+        For example "Vanguard S&P 500 ETF (Exchange-Traded Fund)".
 
     Raises
     ------
