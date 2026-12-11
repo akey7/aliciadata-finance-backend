@@ -2,8 +2,8 @@
 
 | | |
 | --- | --- |
-| **Contract version** | 55 |
-| **Last updated** | 2026-11-27 |
+| **Contract version** | 56 |
+| **Last updated** | 2026-12-10 |
 | **Source of truth** | `aliciadata-finance-backend` (backend, formerly `fuzzy-system-research`). The copy in `aliciadata-finance-frontend` (formerly `fuzzy-system-finance`) is a mirror. |
 
 This file is stored **byte-for-byte identically** in both repos. It describes the files the backend uploads to one S3-compatible bucket (served by a self-hosted Garage server, accessed with `boto3`) and the frontend reads. Treat it as a public API.
@@ -43,6 +43,7 @@ Every file is stored under a **date prefix** `YYYY-MM-DD/` inside its folder, on
 <S3_PORTFOLIO_OPTIMIZATION_FOLDER>/YYYY-MM-DD/portfolio_optimization_plot_data.h5
 <S3_PORTFOLIO_OPTIMIZATION_FOLDER>/YYYY-MM-DD/portfolio_backtest_daily.csv      (since v36)
 <S3_PORTFOLIO_OPTIMIZATION_FOLDER>/YYYY-MM-DD/portfolio_backtest_metadata.yml   (since v36)
+<S3_PORTFOLIO_OPTIMIZATION_FOLDER>/YYYY-MM-DD/ticker_names.yml                  (since v56)
 <S3_TIME_SERIES_FOLDER>/YYYY-MM-DD/all_forecasts.csv
 <S3_TIME_SERIES_FOLDER>/YYYY-MM-DD/all_forecasts_metadata.yml   (since v21)
 ```
@@ -75,7 +76,7 @@ A date is **available** only when its data is complete in **both** folders:
 1. Key `<S3_PORTFOLIO_OPTIMIZATION_FOLDER>/YYYY-MM-DD/optimization_metadata.yml` exists. The backend uploads this file last of all the files for a date, so its presence means both optimization files for that date are complete (and, since v10, that the forecasts were uploaded just before).
 2. Key `<S3_TIME_SERIES_FOLDER>/YYYY-MM-DD/all_forecasts.csv` exists.
 
-Since v10, one backend run computes everything first and then uploads its files in the order `all_forecasts.csv`, `all_forecasts_metadata.yml` (since v21), `portfolio_optimization_plot_data.h5`, `portfolio_backtest_daily.csv` and `portfolio_backtest_metadata.yml` (since v36), `optimization_metadata.yml`; if any computation fails, nothing is uploaded. Because `optimization_metadata.yml` is last, its presence (for v21+ runs) also means the forecasts metadata is complete, and for v36+ runs that both backtest files are. `all_forecasts_metadata.yml` and the backtest files are not part of the availability rule, since older dates do not have them. Readers must still check both folders, because dates written before v10 came from two separate scripts. Dates present in only one folder (for example, only one of the two pre-v10 scripts was run) are **not** available and must not be offered to users.
+Since v10, one backend run computes everything first and then uploads its files in the order `all_forecasts.csv`, `all_forecasts_metadata.yml` (since v21), `portfolio_optimization_plot_data.h5`, `portfolio_backtest_daily.csv` and `portfolio_backtest_metadata.yml` (since v36), `ticker_names.yml` (since v56), `optimization_metadata.yml`; if any computation fails, nothing is uploaded. Because `optimization_metadata.yml` is last, its presence (for v21+ runs) also means the forecasts metadata is complete, for v36+ runs that both backtest files are, and for v56+ runs that `ticker_names.yml` is. `all_forecasts_metadata.yml`, the backtest files, and `ticker_names.yml` are not part of the availability rule, since older dates do not have them. Readers must still check both folders, because dates written before v10 came from two separate scripts. Dates present in only one folder (for example, only one of the two pre-v10 scripts was run) are **not** available and must not be offered to users.
 
 **To find the dates,** list each folder with S3 `ListObjectsV2` using `Bucket=<bucket>` and `Prefix="<folder>/"`:
 
@@ -86,7 +87,7 @@ Since v10, one backend run computes everything first and then uploads its files 
 General behavior of every file:
 
 - **History.** Each date folder is a snapshot of one run. Comparing dates is valid (same keys, formats, and units within a contract version), but a date folder written under an older contract version keeps the format of that version.
-- **Non-atomic.** The files are uploaded one after the other (forecasts, forecasts metadata, `.h5`, the backtest files, then optimization metadata). The completion marker rule above prevents reading a half-uploaded date. While a date is re-run, its files can briefly come from different runs.
+- **Non-atomic.** The files are uploaded one after the other (forecasts, forecasts metadata, `.h5`, the backtest files, the ticker names, then optimization metadata). The completion marker rule above prevents reading a half-uploaded date. While a date is re-run, its files can briefly come from different runs.
 - **Scheduled, not guaranteed** (since v53; before, the backend was run by hand). cron runs the backend once per trading day, after the market closes, for the most recent trading day, so a new date normally appears each trading evening. A run can still fail or be missed, and past dates can be added later (see "Re-runs and past dates"), so there is no guaranteed update schedule. The frontend should display the data dates (see below) so a stale dataset is visible, rather than assuming data is current.
 - **Content type and ACLs.** The backend sets none. Do not rely on the `Content-Type` of an object; decide how to parse from the key name.
 - **Not investment advice: one disclaimer, shown once.** Display this wording exactly once, at the bottom of the UI:
@@ -97,7 +98,7 @@ General behavior of every file:
 
 ## Shared conventions
 
-- **Tickers** are the strings used by Massive.com, e.g. `NVDA`, `QQQ`. At the time of writing the set is `ETHA, FXE, GLD, IBIT, NVDA, QQQ, VOO, VXUS, XBI, XLE`, but **the frontend must not hardcode it**. Read the ticker list from `optimization_metadata.yml` (`tickers`) or from the `all_forecasts.csv` column names. The set can change.
+- **Tickers** are the strings used by Massive.com, e.g. `NVDA`, `QQQ`. At the time of writing the set is `ETHA, FXE, GLD, IBIT, NVDA, QQQ, VOO, VXUS, XBI, XLE`, but **the frontend must not hardcode it**. Read the ticker list from `optimization_metadata.yml` (`tickers`) or from the `all_forecasts.csv` column names. The set can change. Since v56, each date folder also has the full names of the tickers and of the exogenous variables (see "`ticker_names.yml`").
 - **Prices** are daily close prices in US dollars as returned by Massive.com with `adjusted=true`, i.e. adjusted by Massive.com's rules. Treat them as "adjusted close" and do not assume dividend adjustment.
 - **Returns** are computed from **simple** (not log) daily returns of consecutive adjusted closes and expressed in **percent** (1.5 means 1.5 %).
 - **Volatility** means the standard deviation (σ) of returns, in percent. Fields and attributes named `risk` (for example `optimum_portfolio.risk` and the `.h5` attribute `risk_units`) hold volatility; they keep that name for compatibility.
@@ -550,6 +551,34 @@ units:
 
 ---
 
+## `ticker_names.yml`
+
+**Folder:** `S3_PORTFOLIO_OPTIMIZATION_FOLDER`. **Key:** `<S3_PORTFOLIO_OPTIMIZATION_FOLDER>/YYYY-MM-DD/ticker_names.yml`. **Format:** YAML (block style, keys sorted alphabetically, one line per symbol), UTF-8; parse with a safe YAML loader. *Added in v56; older date folders do not have it, so treat it as optional.*
+
+The full name of every ticker in the date folder and of every exogenous variable of its ARIMAX forecasts (such as the S&P 500 index), as a **flat map** from symbol to name.
+
+### Example
+
+Illustrative: the VOO and I:SPX values are built from Massive.com's real ticker details, and the NVDA line shows another type that is spelled out.
+
+```yaml
+I:SPX: Standard & Poor's 500 (indices)
+NVDA: NVIDIA Corp (Common Stock)
+VOO: Vanguard S&P 500 ETF (Exchange-Traded Fund)
+```
+
+### Fields
+
+| Path | Type | Meaning |
+| --- | --- | --- |
+| `<SYMBOL>` | string | The full name of a ticker or an exogenous variable, as `<name> (<kind>)`. For a ticker, the key is its symbol in **uppercase**, as in `optimization_metadata.yml` (unlike the lowercase keys of `all_forecasts_metadata.yml`). For an exogenous variable, the key is its symbol exactly as in `models.arimax.exogenous_variables[].symbol` of the same date's `all_forecasts_metadata.yml`, such as `I:SPX`; it can contain a colon. |
+
+- **Keys.** Exactly one key per ticker, the same set as `tickers` in that date folder's `optimization_metadata.yml`, plus one key per exogenous variable listed in `models.arimax.exogenous_variables` of the same date's `all_forecasts_metadata.yml`. No symbol is both. Look names up by symbol, and do not read the ticker list or the exogenous variables from this file: read them from those two files. The file has no other keys: unlike the metadata files, it has no `computed_at` or `contract_version`, which would mix with the symbols. It comes from the same run as the other files in its date folder, so their `computed_at` and `contract_version` apply to it.
+- **Values.** `<name>` is the `name` field of Massive.com's ticker details (`/v3/reference/tickers/<symbol>`), or the symbol itself when the details have no name, as in `I:SPX (indices)`. When the details have a `type` field (tickers do), `<kind>` spells it out (for example `ETF` becomes `Exchange-Traded Fund`, `CS` becomes `Common Stock`, and `ETV` becomes `Exchange-Traded Vehicle`). When they have none (indices do not), `<kind>` is the details' `market` field exactly as Massive.com gives it (for example `indices`). When the type is not one the backend describes, or there is neither a type nor a market, `<kind>` is `unknown`, as in `Some Fund (unknown)`. The descriptions are backend settings and can change. Treat each value as one display string: do not parse it, and do not hard-code names. Every value is non-empty.
+- **When the names were fetched.** The names are those Massive.com gave when the date folder was computed (its `computed_at` in the metadata files), not on the folder's date. A backfill of many past dates fetches them once, so those dates share that day's names. A name can differ between date folders if Massive.com changes it.
+
+---
+
 ## `all_forecasts.csv`
 
 **Folder:** `S3_TIME_SERIES_FOLDER`. **Key:** `<S3_TIME_SERIES_FOLDER>/YYYY-MM-DD/all_forecasts.csv`. **Format:** CSV with a header row, UTF-8, comma-separated, written by `pandas.DataFrame.to_csv(index=True)` (the index is the first column). Read it with the first column parsed as dates, e.g. `pandas.read_csv(..., index_col="pred_date", parse_dates=True)`.
@@ -812,10 +841,11 @@ Checked against real backend output (2026-10-11), unless dated otherwise:
 
 **Not yet** verified against real data (derived from the code):
 
-- That the date folder equals `date_updated.date_to`, and the upload order (`all_forecasts.csv`, `all_forecasts_metadata.yml`, `.h5`, `portfolio_backtest_daily.csv`, `portfolio_backtest_metadata.yml`, then `optimization_metadata.yml`). The upload order is covered by unit tests (`tests/test_pipeline.py`), and the construction of the date part of the key and of local paths is covered by unit tests (`tests/test_layout.py`).
+- That the date folder equals `date_updated.date_to`, and the upload order (`all_forecasts.csv`, `all_forecasts_metadata.yml`, `.h5`, `portfolio_backtest_daily.csv`, `portfolio_backtest_metadata.yml`, `ticker_names.yml`, then `optimization_metadata.yml`). The upload order is covered by unit tests (`tests/test_pipeline.py`), and the construction of the date part of the key and of local paths is covered by unit tests (`tests/test_layout.py`).
 - The v8 NYSE calendar behavior on real data (covered by unit tests in `tests/test_date_manager.py`).
 - `all_forecasts_metadata.yml` (v21) on real output. The metric formulas are covered by unit tests on hand-computed tables (`tests/test_metrics.py`), and the file's windows and upload order by `tests/test_pipeline.py`.
 - The ARIMAX metrics (`ticker_metrics.<ticker>.arimax` and `models.arimax`, v55) on real output. Their formulas are covered by unit tests on hand-computed tables (`tests/test_metrics.py`), and the file by `tests/test_pipeline.py`. The `T_arimax` columns (v54) were looked over by the human in a dev run on 2026-11-27; their lagged regressors, candidate orders, forecasts, and missing-data rules are covered by unit tests (`tests/test_arimax_models.py`, `tests/test_ticker_predict.py`, `tests/test_arima_workers.py`).
+- `ticker_names.yml` (v56) on real output, including the type codes Massive.com returns for the current tickers and the market it returns for `I:SPX`. The names, the type descriptions, the market used when there is no type, `unknown` for an undescribed type or neither a type nor a market, the symbol in place of a missing name, the read-back check, and the upload order are covered by unit tests (`tests/test_ticker_names.py`, `tests/test_ticker_download_manager.py`, `tests/test_pipeline.py`, `tests/test_backfill.py`).
 - `NaN` entries in `efficient_frontier/xs` (inferred from the code for infeasible target returns). Readers must handle `NaN` regardless.
 - The match between `final_optimization` and the `.h5` file on real output, by reading the file directly. It is covered by unit tests and checked on every run before upload, and a real run passed that check.
 - The objects in the bucket for the backtest files. Only the local files were read.
@@ -826,6 +856,7 @@ Checked against real backend output (2026-10-11), unless dated otherwise:
 
 | Version | Date | Change |
 | --- | --- | --- |
+| 56 | 2026-12-10 | **Additive.** New file `ticker_names.yml` in each date folder of the portfolio optimization folder: a flat YAML map from each symbol to its full name, `<name> (<kind>)`, built from Massive.com's ticker details; `<name>` is the symbol itself when Massive.com gives no name. `<kind>` spells out the type code when there is one (for example `ETF` becomes `Exchange-Traded Fund` and `CS` becomes `Common Stock`), and is otherwise the details' `market` as given (`indices` for an index); a type the backend does not describe, or neither a type nor a market, gives `unknown`. One key per ticker in `optimization_metadata.yml`'s `tickers` (uppercase), plus one per exogenous variable in `all_forecasts_metadata.yml`'s `models.arimax.exogenous_variables` (for example `I:SPX: Standard & Poor's 500 (indices)`), and no other keys (no `computed_at` or `contract_version`). It is uploaded after `portfolio_backtest_metadata.yml` and before `optimization_metadata.yml`, which is still last, so the availability rule is unchanged. A run now also fails before uploading if the ticker details cannot be fetched. No existing file, key, column, value, or unit changes. Date folders written before v56 lack the file unless recomputed. Frontend: no change required; the names are available to read, keyed by symbol; treat the file as optional. |
 | 55 | 2026-11-27 | **Additive.** `all_forecasts_metadata.yml` now scores the ARIMAX forecasts (v54). Each `ticker_metrics.<ticker>` gains an `arimax` block: `rmse`, `mae`, `mape`, `directional_accuracy`, `n_directional` (as for ARIMA), `n_evaluated` (days on which ARIMAX, ARIMA, naive, and the actual are all present, normally the ticker's own `n_evaluated`), and two comparisons on those same days, `vs_naive` and `vs_arima`, each with `relative_mae` (ARIMAX MAE ÷ the other model's MAE) and `skill` (1 − that). `models` gains an `arimax` block describing the model, including its `exogenous_variables` (symbol, source, transform, `lag_sessions`) and `fit_returns`. No existing key, value, unit, file, column, or the upload order changes: the ARIMA and naive metrics are computed exactly as before. A cached forecasts file is reused as before; the metadata is rebuilt from it on every run, so re-running a v54 date gives it the new blocks. Added the fields, an example, a note on reading the comparisons (values near 1 are expected, and small differences are noise over one window), and suggested wording. Frontend: no change required; optionally show ARIMAX's `vs_naive` and `vs_arima` skill next to ARIMA's, treating both new blocks as optional (absent before v55), and fill the regressor names from `models.arimax.exogenous_variables`. |
 | 54 | 2026-11-27 | **Additive.** `all_forecasts.csv` gains four columns per ticker, after its ARIMA columns and before `T_naive`: `T_arimax` (float, may be empty), an ARIMAX forecast of the close, and `T_arimax_p`, `T_arimax_d`, `T_arimax_q` (nullable integers), its order. ARIMAX is a regression of the ticker's daily log return on exogenous variables (currently the S&P 500 index's daily log return, lagged one session) with ARMA(p, q) errors, fit on the same training windows as ARIMA with one log return fewer; orders are chosen by lowest BIC with `(0, 0)` as a candidate. `T_arimax` is empty where `T_arima` is, and on rows whose exogenous value is missing. No existing column, file, key, value, unit, or the upload order changes; `all_forecasts_metadata.yml` is unchanged and does not score ARIMAX yet. The backend retrains a cached forecasts file without ARIMAX columns, so a date folder recomputed after this change gets them. Date folders written before v54 lack them unless recomputed. Added the suffix rules for `_arimax` and its order columns, and an "ARIMAX" note under "How the forecasts are produced". Frontend: no change required; make sure columns are matched by exact suffix (`_arima` must not pick up `_arimax`, nor `_arima_p` pick up `_arimax_p`); optionally plot `T_arimax`, treating it as optional; show no ARIMAX accuracy until the metadata has it. |
 | 53 | 2026-11-24 | Documentation only; no change to files, keys, folder names, columns, types, units, values, the upload order, or the environment variable names. The backend now runs on its own Hetzner VPS, separate from the one that hosts Garage and the frontend, in a Docker container started by cron once per trading day after the market closes, for the most recent trading day, instead of by hand on a local machine. It still uploads through Garage's S3 API exactly as before. "Where the data lives" says where the backend runs, "Manual cadence" becomes "Scheduled, not guaranteed", and reader requirement 8 no longer says runs are manual. Frontend: no change required; a new date normally appears each trading evening, but keep listing dates on every load and showing the data date, since a run can still fail or be missed; replace its copy with this file. |

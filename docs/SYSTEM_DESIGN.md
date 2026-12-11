@@ -41,13 +41,15 @@ One run of `scripts/run_optimization_and_time_series.py` downloads prices, then 
    ├─ memory_usage.py                             peak memory, printed after the run
    └─ pipeline.py                                 runs the steps below
         │
- [Massive.com API] ──► 1. PRICES AND EXOGENOUS VARIABLES
+ [Massive.com API] ──► 1. PRICES, EXOGENOUS VARIABLES, AND TICKER NAMES
                          data/ticker_download_manager.py   download; tickers cached in input/annual/,
-                                                           exogenous variables in input/exogenous/
+                                                           exogenous variables in input/exogenous/,
+                                                           ticker details in input/ticker_information/
                          data/date_manager.py              NYSE trading calendar
                          data/prices.py                    wide price table, cut off at the as-of date, recent sessions,
                                                            exogenous gaps
                          pipeline.py, load_exogenous()     exogenous values checked against the forecasts' sessions
+                         pipeline.py, load_ticker_names()  names built and checked (data/ticker_names.py), .yml writer
         │
         ├────────────────────────────────┐   (run in order: 2, then 3)
         ▼                                ▼
@@ -80,6 +82,7 @@ One run of `scripts/run_optimization_and_time_series.py` downloads prices, then 
 - The ARIMA window and the number of scored forecast days, and the optimization's weight cap, plot array lengths, and random seed come from the configuration file (see "Model settings" in [INSTALLATION_AND_EXECUTION.md](INSTALLATION_AND_EXECUTION.md#model-settings)). The optimization uses the backtest's training window length.
 - The optimization has one definition, `PortfolioProblem` in `optimization/problem.py`. Its constraint set is used by every optimizer and by the random portfolios, and its `portfolio_stats()` computes every return, volatility, and Sharpe ratio that is uploaded, so the plot cannot drift from the optimization. `workflow.py` checks the invariants (see its `check_optimization_invariants()`) before the files are written, then reads both written files back and checks that they agree.
 - The backtest (`optimization/backtest.py`) replays past rebalance dates. It passes each `PortfolioProblem` only the closes up to that date, and uses the same optimizer and constraints as the live run, so it evaluates the method the dashboard shows. Its training window, rebalance interval, and scored days come from the configuration file; its scored days are set independently of the forecasts', so the two evaluations can cover different periods ending on the same as-of date. It needs complete prices: a missing close or NYSE session stops the run. Its metadata also records the live optimization as `final_optimization`, without solving it again, and `verify_final_optimization()` checks that record against both optimization files. The last rebalance is one holding period older than the live portfolio, so it differs from it.
+- The full names of the tickers and the exogenous variables (`ticker_names.yml`) come from Massive.com's ticker details, fetched in step 1 so that a failure stops the run before the long steps. Each name is the asset's name and a description of its type code, or, for an index, which has no type code, its market as Massive.com gives it (`data/ticker_names.py`). A missing name is replaced by the symbol, and an unknown type code, or neither a type nor a market, gives `(unknown)`; each prints a warning in the run's output instead of failing the run.
 - Nothing is uploaded unless every step succeeds, including those checks.
 
 ## Files read and written
@@ -91,6 +94,7 @@ One run of `scripts/run_optimization_and_time_series.py` downloads prices, then 
    config/modeling_and_optimization.yml     load_config()
    input/annual/Tickers YYYY-MM-DD.csv      price cache, reused for the run date
    input/exogenous/Exogenous YYYY-MM-DD.csv   exogenous variables' cache (e.g. I:SPX), reused for the run date
+   input/ticker_information/Ticker details YYYY-MM-DD.csv   names, type codes, markets, reused for the run date
    input/Risk Free Rate History YYYY-MM-DD.csv   T-bill cache, reused for the run date
         │
         ▼
@@ -107,7 +111,8 @@ One run of `scripts/run_optimization_and_time_series.py` downloads prices, then 
      ├── portfolio_optimization_plot_data.h5  ◄── write_plot_data_h5()           [3]
      ├── portfolio_backtest_daily.csv         ◄── write_backtest_daily()         [4]
      ├── portfolio_backtest_metadata.yml      ◄── write_backtest_metadata()      [5]
-     └── optimization_metadata.yml            ◄── write_optimization_metadata()  [6]
+     ├── ticker_names.yml                     ◄── write_ticker_names()           [6]
+     └── optimization_metadata.yml            ◄── write_optimization_metadata()  [7]
                                                   (uploaded last: marks the date complete)
         │
         ▼
@@ -162,13 +167,16 @@ The backend uses the following folders. You don't need to create them: the scrip
 
 3. `input/exogenous/`: Holds the cached downloads of the exogenous variables (one file per run date, `Exogenous YYYY-MM-DD.csv`): the regressors of the ARIMAX forecasts, such as the S&P 500 index (`I:SPX`), listed under `exogenous_variables` in `config/modeling_and_optimization.yml`. They are downloaded with the tickers, over the same range, but kept apart from the tickers being modeled, in the same long format (the symbol in the `ticker` column, its value in `close`). Like the prices, they are cut off at a run's as-of date. A cached file that lacks a configured variable, or starts after the sessions the forecasts use, is downloaded again automatically; a session missing inside the range is reported, and a variable with no value at all fails the run.
 
-4. `output/`: Holds the results of runs, in one folder per data as-of date (the last NYSE trading day in the run's data). Subfolders are created automatically. The layout mirrors the frontend buckets, where each file's key is its path below `output/<kind>/`:
+4. `input/ticker_information/`: Holds the cached ticker details (one file per run date, `Ticker details YYYY-MM-DD.csv`): the name, type code, and market of each ticker and exogenous variable as Massive.com returns them, from which `ticker_names.yml` is built. A cached file that lacks one of them, or has no market column, is downloaded again automatically.
+
+5. `output/`: Holds the results of runs, in one folder per data as-of date (the last NYSE trading day in the run's data). Subfolders are created automatically. The layout mirrors the frontend buckets, where each file's key is its path below `output/<kind>/`:
 
    ```
    output/portfolio_optimization/YYYY-MM-DD/optimization_metadata.yml
    output/portfolio_optimization/YYYY-MM-DD/portfolio_optimization_plot_data.h5
    output/portfolio_optimization/YYYY-MM-DD/portfolio_backtest_daily.csv
    output/portfolio_optimization/YYYY-MM-DD/portfolio_backtest_metadata.yml
+   output/portfolio_optimization/YYYY-MM-DD/ticker_names.yml
    output/time_series/YYYY-MM-DD/all_forecasts.csv
    output/time_series/YYYY-MM-DD/all_forecasts_metadata.yml
    output/time_series/YYYY-MM-DD/all_forecasts_settings.yml   (local only, not uploaded)
@@ -199,9 +207,10 @@ These modules are imported by the scripts and are not meant to be executed direc
 
 | Module (under `src/aliciadata_finance_backend/`) | Purpose                                                                                                                                                 | Uploads to front end?                |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| `backfill.py`                               | One-time backfill (`--past-days N`): one price download long enough for the oldest date, an early check that every session and close the runs need is present, the exogenous variables downloaded once over the same range, the risk-free cache filled once, then one run per date, oldest first, each in its own process (the entry script with `--as-of` and the pinned cache date). Dates already complete (in the bucket's folders when uploading) are skipped unless `--force`; a failed date does not stop the others; each date's status, time, and peak memory go to `output/backfill/`. | No (each run uploads its own date) |
+| `backfill.py`                               | One-time backfill (`--past-days N`): one price download long enough for the oldest date, an early check that every session and close the runs need is present, the exogenous variables downloaded once over the same range, the risk-free cache filled once, the ticker details downloaded once, then one run per date, oldest first, each in its own process (the entry script with `--as-of` and the pinned cache date). Dates already complete (in the bucket's folders when uploading) are skipped unless `--force`; a failed date does not stop the others; each date's status, time, and peak memory go to `output/backfill/`. | No (each run uploads its own date) |
 | `config.py`                                 | Reads and strictly validates `config/modeling_and_optimization.yml` into `TimeSeriesConfig`, `PortfolioOptimizationConfig`, `PortfolioBacktestConfig`, and the list of `ExogenousVariable`s (symbol, source, transform, lag). | No |
-| `data/ticker_download_manager.py`           | Downloads new data from Massive.com or retrieves old data from the cache: the tickers (`input/annual/`) and, apart from them, the exogenous variables (`input/exogenous/`).                                                                              | No                                   |
+| `data/ticker_download_manager.py`           | Downloads new data from Massive.com or retrieves old data from the cache: the tickers (`input/annual/`) and, apart from them, the exogenous variables (`input/exogenous/`) and the name, type code, and market of the tickers and exogenous variables (`get_ticker_details()`, `input/ticker_information/`). | No |
+| `data/ticker_names.py`                      | Pure helpers for `ticker_names.yml`: the display name of each ticker and exogenous variable, `<name> (<kind>)`, where `<kind>` is the type code's description from `TYPE_DESCRIPTIONS`, or the market as Massive.com gives it when there is no type (indices), or `unknown` when neither applies (`unknown_kinds()` lists those for the run's warning). Also the `.yml` writer and a read-back check. | No |
 | `data/date_manager.py`                      | Date and business day calculations on the NYSE trading calendar (via `exchange_calendars`).                                                             | No                                   |
 | `data/prices.py`                            | Pivots downloaded prices to a wide table, cuts it off at an as-of date (so a run for a past date sees no later price), and selects the most recent trading sessions; lists the sessions an exogenous variable has no value on (`exogenous_gaps()`).                                                              | No                                   |
 | `optimization/problem.py`                   | `PortfolioProblem`, the one definition of the optimization: mean and covariance estimates, risk-free rate, the constraint set (`bounds()`, `constraints()`: long-only, sum to 1, configurable cap), `portfolio_stats()` (every uploaded return, volatility, and Sharpe ratio), a seeded sampler of feasible random portfolios, and the annualization helpers. | No |
@@ -213,7 +222,7 @@ These modules are imported by the scripts and are not meant to be executed direc
 | `forecasting/ticker_predict.py`             | `ArimaWalkForward`: walk-forward ARIMA and ARIMAX training over rolling windows, in one worker pool; `load_or_train_forecasts` caches the result, and retrains a cached file whose rows do not match the data, that has no ARIMAX columns (`cached_forecasts_match`), or whose saved settings differ or are missing (`forecast_cache_settings`, `changed_forecast_settings`).                                      | No                                   |
 | `forecasting/metrics.py`                    | Accuracy of the ARIMA, ARIMAX, and naive forecasts over the configured number of most recent trading days (RMSE, MAE, MAPE, relative MAE, skill, directional accuracy; ARIMAX compared with both naive and ARIMA on the same days) for `all_forecasts_metadata.yml`. | No |
 | `memory_usage.py`                           | Peak resident set size of the main process and of the largest ARIMA worker, from the operating system's counters, and an upper bound for all processes together; printed by the entry script after a run. macOS and Linux only: on Windows nothing is measured. | No |
-| `pipeline.py`                               | Orchestrates one backend run, including downloading the exogenous variables with the tickers and checking them (`load_exogenous()`), and its uploads (`all_forecasts.csv`, `all_forecasts_metadata.yml`, `.h5`, the two backtest files, then `optimization_metadata.yml` last). | Yes                                  |
+| `pipeline.py`                               | Orchestrates one backend run, including downloading the exogenous variables with the tickers and checking them (`load_exogenous()`), fetching the names of the tickers and exogenous variables (`load_ticker_names()`), and its uploads (`all_forecasts.csv`, `all_forecasts_metadata.yml`, `.h5`, the two backtest files, `ticker_names.yml`, then `optimization_metadata.yml` last). | Yes                                  |
 | `storage/layout.py`                         | Builds the dated `output/` paths and matching bucket keys (`<folder>/YYYY-MM-DD/<file>`).                                                               | No                                   |
 | `storage/s3_uploader.py`                    | Uploads files to the one S3 bucket (`S3_BUCKET_NAME`) by full object key; requires every bucket variable, and rejects an endpoint that names the bucket or has a path. Also checks whether an object exists (`object_exists()`), which a backfill uses to skip dates already complete.                       | Yes (other modules use it to upload) |
 

@@ -1,17 +1,18 @@
-# Image that runs the backend on its own Hetzner VPS, where Ansible installs
-# it and cron runs it after each trading day's close. See "Deployment" in
-# docs/SYSTEM_DESIGN.md and "Running in Docker" in
-# docs/INSTALLATION_AND_EXECUTION.md. .dockerignore keeps .env, input/,
-# output/, and development files out of the build.
+#Image that runs the backend ephemerally.
+#On our infrastructure it is run on a Hetzner VPS after the end of a trading day with a cron job. Ansible is used to build the docker image and install the cron job on the VPS. See "Deployment" in
+#docs/SYSTEM_DESIGN.md and "Running in Docker" in 
+#docs/INSTALLATION_AND_EXECUTION.md 
 
-# Python pinned to the same patch version as .python-version
-FROM python:3.13.5-slim-bookworm
 
-# uv, pinned to an exact version
+#############################################################
+###              BUILDER                                  ###
+#############################################################
+FROM python:3.13-slim-trixie AS builder
+
+#uv, pinned to an exact version
 COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /bin/
 
-# Use the image's Python (never a downloaded one), and keep the project's
-# environment in /app/.venv
+#Never download python since we are layering uv's built app into a distroless python image. 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
@@ -19,29 +20,32 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-# 1. The production dependencies, exactly as locked in uv.lock (no dev group).
-# Only the files they depend on are copied first, so this layer is rebuilt
-# only when the dependencies change.
-COPY pyproject.toml uv.lock .python-version ./
-RUN uv sync --locked --no-dev --no-install-project
+#Production dependencies as locked in uv.lock used to keep build consistent. 
+COPY pyproject.toml uv.lock ./
 
-# 2. The project itself, installed into the same environment with the same
-# options
+#Project itself
 COPY README.md ./
 COPY config/ ./config/
 COPY scripts/ ./scripts/
 COPY src/ ./src/
-RUN uv sync --locked --no-dev
 
-RUN useradd appuser --create-home && mkdir input && chown appuser input && chown -R appuser /app
-USER appuser
+#Install project and dependencies into .venv, no cache so our image isn't bloated by uv's cache. 
+RUN uv sync --locked --no-dev --no-cache
+
+#############################################################
+###              PRODUCTION                               ###
+#############################################################
+FROM gcr.io/distroless/python3-debian13:nonroot AS production
+WORKDIR /app
+
+#Copy all of our built app into our final image
+COPY --from=builder --chown=nonroot:nonroot /app /app
+
+#Ensure python knows where all of our project dependencies live
+ENV PYTHONPATH="/app/src:/app/.venv/lib/python3.13/site-packages"
 
 ENV PATH="/app/.venv/bin:$PATH" \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-# uv run checks the environment against uv.lock before running, with the
-# same --locked --no-dev options as the build, so it uses exactly the
-# configured production dependencies. If anything were missing it would
-# install it (from the network) rather than run without it; --locked makes
-# it fail instead if uv.lock does not match pyproject.toml.
-CMD ["uv", "run", "--locked", "--no-dev", "python", "./scripts/run_optimization_and_time_series.py"]
+CMD ["./scripts/run_optimization_and_time_series.py"]

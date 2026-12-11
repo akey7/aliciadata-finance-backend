@@ -23,6 +23,7 @@ from aliciadata_finance_backend.storage.layout import (
     PORTFOLIO_BACKTEST_DAILY_FILENAME,
     PORTFOLIO_BACKTEST_METADATA_FILENAME,
     PORTFOLIO_OPTIMIZATION,
+    TICKER_NAMES_FILENAME,
     TIME_SERIES,
     as_of_date_str,
     backfill_log_path,
@@ -43,6 +44,7 @@ def test_contract_file_names():
     assert ALL_FORECASTS_METADATA_FILENAME == "all_forecasts_metadata.yml"
     assert PORTFOLIO_BACKTEST_DAILY_FILENAME == "portfolio_backtest_daily.csv"
     assert PORTFOLIO_BACKTEST_METADATA_FILENAME == "portfolio_backtest_metadata.yml"
+    assert TICKER_NAMES_FILENAME == "ticker_names.yml"
 
 
 # as_of_date_str

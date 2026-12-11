@@ -28,6 +28,7 @@ from aliciadata_finance_backend.data.prices import pivot_close_wide
 from aliciadata_finance_backend.pipeline import (
     EXOGENOUS_DOWNLOAD_FOLDER,
     PORTFOLIO_FOLDER_ENV,
+    TICKER_DETAILS_FOLDER,
     TIME_SERIES_FOLDER_ENV,
     first_rebalance_date,
     price_download_sessions,
@@ -105,6 +106,8 @@ class FakeTickerDownloadManager:
         cached_df: pd.DataFrame | None = None,
         exogenous_df: pd.DataFrame | None = None,
         cached_exogenous_df: pd.DataFrame | None = None,
+        ticker_details: dict | None = None,
+        cached_ticker_details: dict | None = None,
     ):
         self.long_df = long_df
         self.cached_df = cached_df
@@ -113,9 +116,15 @@ class FakeTickerDownloadManager:
             exogenous_values(long_df) if exogenous_df is None else exogenous_df
         )
         self.cached_exogenous_df = cached_exogenous_df
+        # Massive.com ticker details: fresh, and today's cache (if given).
+        self.ticker_details = (
+            dict(TICKER_DETAILS) if ticker_details is None else ticker_details
+        )
+        self.cached_ticker_details = cached_ticker_details
         self.tickers = list(SYNTHETIC_TICKERS)
         self.calls: list[dict] = []
         self.exogenous_calls: list[dict] = []
+        self.ticker_details_calls: list[dict] = []
 
     def get_latest_tickers(self, days_in_past=40, use_cache=True):
         self.calls.append({"days_in_past": days_in_past, "use_cache": use_cache})
@@ -137,6 +146,36 @@ class FakeTickerDownloadManager:
         if use_cache and self.cached_exogenous_df is not None:
             return self.cached_exogenous_df, "start", "end"
         return self.exogenous_df, "start", "end"
+
+    def get_ticker_details(self, folder_name, symbols=None, use_cache=True):
+        self.ticker_details_calls.append(
+            {
+                "folder_name": folder_name,
+                "symbols": list(symbols) if symbols is not None else None,
+                "use_cache": use_cache,
+            }
+        )
+        if use_cache and self.cached_ticker_details is not None:
+            return dict(self.cached_ticker_details)
+        return dict(self.ticker_details)
+
+
+# Massive.com details (name, type code, market) of the synthetic tickers and
+# the exogenous variable, and the names ticker_names.yml must hold for them.
+# GLD is given type CS only to exercise the type mapping; I:SPX, like a real
+# index, has no type, so its market is used.
+TICKER_DETAILS = {
+    "XBI": ("SPDR S&P Biotech ETF", "ETF", "stocks"),
+    "QQQ": ("Invesco QQQ Trust, Series 1", "ETF", "stocks"),
+    "GLD": ("SPDR Gold Trust", "CS", "stocks"),
+    "I:SPX": ("Standard & Poor's 500", "", "indices"),
+}
+TICKER_NAMES = {
+    "XBI": "SPDR S&P Biotech ETF (Exchange-Traded Fund)",
+    "QQQ": "Invesco QQQ Trust, Series 1 (Exchange-Traded Fund)",
+    "GLD": "SPDR Gold Trust (Common Stock)",
+    "I:SPX": "Standard & Poor's 500 (indices)",
+}
 
 
 def exogenous_values(
@@ -243,7 +282,7 @@ def expected_as_of() -> str:
     return wide_prices().index[-1].strftime("%Y-%m-%d")
 
 
-def test_full_run_writes_six_files_and_uploads_in_order(upload_env, deps):
+def test_full_run_writes_seven_files_and_uploads_in_order(upload_env, deps):
     _, _, uploader, kwargs = deps
     result = run_pipeline(**kwargs)
     as_of = expected_as_of()
@@ -255,6 +294,7 @@ def test_full_run_writes_six_files_and_uploads_in_order(upload_env, deps):
         result.metadata_path,
         result.backtest_daily_path,
         result.backtest_metadata_path,
+        result.ticker_names_path,
     ):
         assert os.path.isfile(path)
         assert f"{os.sep}{as_of}{os.sep}" in path
@@ -264,6 +304,7 @@ def test_full_run_writes_six_files_and_uploads_in_order(upload_env, deps):
         f"{PO_FOLDER}/{as_of}/portfolio_optimization_plot_data.h5",
         f"{PO_FOLDER}/{as_of}/portfolio_backtest_daily.csv",
         f"{PO_FOLDER}/{as_of}/portfolio_backtest_metadata.yml",
+        f"{PO_FOLDER}/{as_of}/ticker_names.yml",
         f"{PO_FOLDER}/{as_of}/optimization_metadata.yml",
     ]
     assert result.uploaded == tuple(key for _, key in uploader.calls)
@@ -288,7 +329,9 @@ def test_local_layout_mirrors_object_keys(upload_env, deps, tmp_path):
         ("portfolio_optimization", PO_FOLDER),
         ("portfolio_optimization", PO_FOLDER),
         ("portfolio_optimization", PO_FOLDER),
+        ("portfolio_optimization", PO_FOLDER),
     ]
+    assert len(uploader.calls) == len(kinds_and_folders)
     for (local, key), (kind, folder) in zip(uploader.calls, kinds_and_folders):
         relative = os.path.relpath(local, tmp_path / "output" / kind)
         assert f"{folder}/" + relative.replace(os.sep, "/") == key
@@ -382,7 +425,7 @@ def test_short_cached_download_is_downloaded_again_once(upload_env, deps):
     assert [call["use_cache"] for call in tdm.calls] == [True, False]
     (window,) = trainer.calls
     assert len(window) == ARIMA_WINDOW_SESSIONS
-    assert len(uploader.calls) == 6
+    assert len(uploader.calls) == 7
     assert result.as_of == expected_as_of()
 
 
@@ -457,7 +500,7 @@ def test_cached_forecasts_skip_training(upload_env, deps):
     assert second.trained_arima is False
     with open(second.forecasts_path) as f:
         assert f.read() == cached
-    assert len(uploader.calls) == 12  # The cached file is still uploaded.
+    assert len(uploader.calls) == 14  # The cached file is still uploaded.
 
 
 def test_cached_forecasts_with_other_scored_days_are_retrained(upload_env, deps):
@@ -886,6 +929,7 @@ def text_files(result) -> dict[str, str]:
         result.metadata_path,
         result.backtest_daily_path,
         result.backtest_metadata_path,
+        result.ticker_names_path,
     )
     contents = {}
     for path in paths:
@@ -1255,3 +1299,158 @@ def test_forecasts_metadata_scores_arimax_against_naive_and_arima(upload_env, de
         assert arimax["vs_arima"]["skill"] == pytest.approx(
             1 - arimax["vs_arima"]["relative_mae"]
         )
+
+
+# Ticker names (contract v56)
+
+ALL_SYMBOLS = list(SYNTHETIC_TICKERS) + list(EXOGENOUS_SYMBOLS)
+
+
+def load_ticker_names_file(result) -> dict:
+    with open(result.ticker_names_path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def test_ticker_names_file_names_every_ticker_and_exogenous_variable(
+    upload_env, deps
+):
+    _, _, _, kwargs = deps
+    result = run_pipeline(**kwargs)
+    assert load_ticker_names_file(result) == TICKER_NAMES
+    assert result.ticker_names_path == os.path.join(
+        kwargs["output_root"],
+        "portfolio_optimization",
+        expected_as_of(),
+        "ticker_names.yml",
+    )
+
+
+def test_ticker_names_have_no_provenance_keys(deps):
+    # A flat map: computed_at and contract_version would mix with the symbols.
+    _, _, _, kwargs = deps
+    names = load_ticker_names_file(run_pipeline(upload=False, **kwargs))
+    assert set(names) == set(ALL_SYMBOLS)
+
+
+def test_ticker_names_file_keeps_its_keys_sorted_one_line_each(deps):
+    _, _, _, kwargs = deps
+    result = run_pipeline(upload=False, **kwargs)
+    with open(result.ticker_names_path, encoding="utf-8") as f:
+        text = f.read()
+    assert list(yaml.safe_load(text)) == sorted(ALL_SYMBOLS)
+    assert len(text.splitlines()) == len(ALL_SYMBOLS)
+
+
+def test_ticker_details_of_tickers_and_exogenous_are_cached_together(deps):
+    tdm, _, _, kwargs = deps
+    run_pipeline(upload=False, **kwargs)
+    assert tdm.ticker_details_calls == [
+        {
+            "folder_name": TICKER_DETAILS_FOLDER,
+            "symbols": ALL_SYMBOLS,
+            "use_cache": True,
+        }
+    ]
+    assert TICKER_DETAILS_FOLDER == os.path.join("input", "ticker_information")
+
+
+def test_refresh_downloads_the_ticker_details_too(deps):
+    tdm, _, _, kwargs = deps
+    run_pipeline(upload=False, refresh_data=True, **kwargs)
+    assert [call["use_cache"] for call in tdm.ticker_details_calls] == [False]
+
+
+@pytest.mark.parametrize("left_out", ["GLD", "I:SPX"])
+def test_ticker_details_cache_without_a_symbol_is_downloaded_again(deps, left_out):
+    _, _, _, kwargs = deps
+    cached = {s: d for s, d in TICKER_DETAILS.items() if s != left_out}
+    tdm = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=N_SESSIONS), cached_ticker_details=cached
+    )
+    kwargs["tdm"] = tdm
+    result = run_pipeline(upload=False, **kwargs)
+    assert [call["use_cache"] for call in tdm.ticker_details_calls] == [True, False]
+    assert load_ticker_names_file(result) == TICKER_NAMES
+
+
+def test_ticker_details_cache_with_an_extra_symbol_is_used(deps):
+    # A cache written for a longer list still covers the run's symbols.
+    _, _, _, kwargs = deps
+    cached = {**TICKER_DETAILS, "VOO": ("Vanguard S&P 500 ETF", "ETF", "stocks")}
+    tdm = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=N_SESSIONS), cached_ticker_details=cached
+    )
+    kwargs["tdm"] = tdm
+    result = run_pipeline(upload=False, **kwargs)
+    assert [call["use_cache"] for call in tdm.ticker_details_calls] == [True]
+    assert load_ticker_names_file(result) == TICKER_NAMES
+
+
+@pytest.mark.parametrize("left_out", ["GLD", "I:SPX"])
+def test_a_symbol_without_details_fails_before_any_output(
+    upload_env, deps, tmp_path, left_out
+):
+    _, trainer, uploader, kwargs = deps
+    details = {s: d for s, d in TICKER_DETAILS.items() if s != left_out}
+    kwargs["tdm"] = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=N_SESSIONS), ticker_details=details
+    )
+    with pytest.raises(ValueError, match="missing"):
+        run_pipeline(**kwargs)
+    assert trainer.calls == []
+    assert uploader.calls == []
+    assert not os.path.exists(tmp_path / "output")
+
+
+def test_types_that_cannot_be_described_are_unknown_and_the_run_goes_on(
+    upload_env, deps, capsys
+):
+    _, _, uploader, kwargs = deps
+    details = {
+        **TICKER_DETAILS,
+        "GLD": ("SPDR Gold Trust", "XYZ", "stocks"),
+        "I:SPX": ("Standard & Poor's 500", "", ""),
+    }
+    kwargs["tdm"] = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=N_SESSIONS), ticker_details=details
+    )
+    result = run_pipeline(**kwargs)
+    names = load_ticker_names_file(result)
+    assert names["GLD"] == "SPDR Gold Trust (unknown)"
+    assert names["I:SPX"] == "Standard & Poor's 500 (unknown)"
+    assert names["XBI"] == TICKER_NAMES["XBI"]
+    out = capsys.readouterr().out
+    assert "Warning: GLD has type 'XYZ'" in out
+    assert "Warning: I:SPX has type ''" in out
+    assert "Warning: XBI" not in out
+    assert uploader.calls[-1][1].endswith("optimization_metadata.yml")
+
+
+def test_missing_names_fall_back_to_the_symbol_and_the_run_goes_on(
+    upload_env, deps, capsys
+):
+    _, _, uploader, kwargs = deps
+    details = {
+        **TICKER_DETAILS,
+        "GLD": (None, "CS", "stocks"),
+        "I:SPX": ("", "", "indices"),
+    }
+    kwargs["tdm"] = FakeTickerDownloadManager(
+        make_long_prices(n_sessions=N_SESSIONS), ticker_details=details
+    )
+    result = run_pipeline(**kwargs)
+    names = load_ticker_names_file(result)
+    assert names["GLD"] == "GLD (Common Stock)"
+    assert names["I:SPX"] == "I:SPX (indices)"
+    out = capsys.readouterr().out
+    assert "Warning: Massive.com gave no name for GLD" in out
+    assert "Warning: Massive.com gave no name for I:SPX" in out
+    assert uploader.calls[-1][1].endswith("optimization_metadata.yml")
+
+
+def test_ticker_names_are_uploaded_before_the_completion_marker(upload_env, deps):
+    _, _, uploader, kwargs = deps
+    run_pipeline(**kwargs)
+    names = [key.rsplit("/", 1)[-1] for _, key in uploader.calls]
+    assert names.index("ticker_names.yml") == len(names) - 2
+    assert names[-1] == "optimization_metadata.yml"
