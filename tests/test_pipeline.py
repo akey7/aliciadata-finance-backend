@@ -17,6 +17,7 @@ import yaml
 
 from conftest import SYNTHETIC_TICKERS, make_long_prices
 from aliciadata_finance_backend import pipeline
+from aliciadata_finance_backend.optimization.portfolio import RISK_FREE_SERIES
 from aliciadata_finance_backend.optimization.workflow import InvariantError
 from aliciadata_finance_backend.config import (
     ExogenousVariable,
@@ -29,8 +30,10 @@ from aliciadata_finance_backend.pipeline import (
     EXOGENOUS_DOWNLOAD_FOLDER,
     PORTFOLIO_FOLDER_ENV,
     TICKER_DETAILS_FOLDER,
+    TREASURY_YIELDS_FOLDER,
     TIME_SERIES_FOLDER_ENV,
     first_rebalance_date,
+    load_risk_free_history,
     price_download_sessions,
     required_sessions,
     run_pipeline,
@@ -80,13 +83,15 @@ PRICE_DOWNLOAD_SESSIONS = price_download_sessions(TS_CONFIG, BT_CONFIG)
 N_SESSIONS = PRICE_DOWNLOAD_SESSIONS
 
 
-def fake_risk_free_history(dm, first_date: pd.Timestamp) -> pd.DataFrame:
+def fake_risk_free_history(
+    tdm, first_date: pd.Timestamp, *, refresh_data: bool = False
+) -> pd.DataFrame:
     # Covers every session of the synthetic prices, starting before them, and
     # changes daily, so a rate from the wrong date is visible. first_date is
     # ignored; test_risk_free_history_is_requested_from_the_first_rebalance
     # checks it.
     dates = pd.bdate_range("2026-06-01", periods=N_SESSIONS + 60)
-    return pd.DataFrame({"DTB3": np.linspace(3.0, 5.0, len(dates))}, index=dates)
+    return pd.DataFrame({RISK_FREE_SERIES: np.linspace(3.0, 5.0, len(dates))}, index=dates)
 
 
 def fake_sessions(last_session: pd.Timestamp, n_sessions: int) -> pd.DatetimeIndex:
@@ -471,7 +476,11 @@ def test_optimization_uses_the_last_rate_dated_before_the_as_of_date(upload_env,
     history = fake_risk_free_history(None, pd.Timestamp("2026-06-01"))
     previous_session = wide_prices().index[-2].normalize()
     assert rate["risk_free_rate_date"] == str(previous_session)
-    assert rate["risk_free_rate"] == pytest.approx(history.loc[previous_session, "DTB3"])
+    assert rate["risk_free_rate"] == pytest.approx(
+        history.loc[previous_session, RISK_FREE_SERIES]
+    )
+    assert rate["source"] == "massive"
+    assert rate["series"] == "yield_3_month"
     assert rate["daily_risk_free_rate"] == pytest.approx(rate["risk_free_rate"] / 252)
 
 
@@ -644,7 +653,7 @@ def test_optimization_failure_uploads_nothing_but_keeps_forecast_cache(
 ):
     _, _, uploader, kwargs = deps
 
-    def failing_rf(dm, first_date):
+    def failing_rf(tdm, first_date, *, refresh_data=False):
         raise RuntimeError("risk-free rate unavailable")
 
     kwargs["risk_free_history_getter"] = failing_rf
@@ -723,9 +732,9 @@ def test_risk_free_history_is_requested_from_the_first_rebalance(upload_env, dep
     _, _, _, kwargs = deps
     requested = []
 
-    def recording_rf(dm, first_date):
+    def recording_rf(tdm, first_date, *, refresh_data=False):
         requested.append(first_date)
-        return fake_risk_free_history(dm, first_date)
+        return fake_risk_free_history(tdm, first_date)
 
     kwargs["risk_free_history_getter"] = recording_rf
     result = run_pipeline(**kwargs)
@@ -1454,3 +1463,78 @@ def test_ticker_names_are_uploaded_before_the_completion_marker(upload_env, deps
     names = [key.rsplit("/", 1)[-1] for _, key in uploader.calls]
     assert names.index("ticker_names.yml") == len(names) - 2
     assert names[-1] == "optimization_metadata.yml"
+
+
+# Risk-free rate history (Massive.com treasury yields)
+
+
+def test_refresh_data_is_passed_to_the_risk_free_history(upload_env, deps):
+    _, _, _, kwargs = deps
+    refresh = []
+
+    def recording_rf(tdm, first_date, *, refresh_data=False):
+        refresh.append(refresh_data)
+        return fake_risk_free_history(tdm, first_date)
+
+    kwargs["risk_free_history_getter"] = recording_rf
+    run_pipeline(refresh_data=True, **kwargs)
+    assert refresh == [True]
+
+
+class FakeYieldsManager:
+    """Stands in for TickerDownloadManager.get_treasury_yields()."""
+
+    def __init__(self, cached: pd.DataFrame | None, downloaded: pd.DataFrame):
+        self.cached = cached
+        self.downloaded = downloaded
+        self.calls: list[tuple[str, str, bool]] = []
+
+    def get_treasury_yields(self, folder_name, date_from, use_cache=True):
+        self.calls.append((folder_name, date_from, use_cache))
+        if use_cache and self.cached is not None:
+            return self.cached
+        return self.downloaded
+
+
+def yields(dates: list[str], rates: list[float]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {RISK_FREE_SERIES: rates, "yield_10_year": [5.0] * len(rates)},
+        index=pd.DatetimeIndex(pd.to_datetime(dates), name="date"),
+    )
+
+
+FIRST_RF_DATE = pd.Timestamp("2026-10-12")
+EARLY = yields(["2026-10-08", "2026-10-09", "2026-10-13"], [4.05, 4.07, 4.06])
+
+
+def test_load_risk_free_history_uses_a_cache_that_reaches_back():
+    tdm = FakeYieldsManager(cached=EARLY, downloaded=yields([], []))
+    assert load_risk_free_history(tdm, FIRST_RF_DATE) is EARLY
+    assert tdm.calls == [(TREASURY_YIELDS_FOLDER, "2026-09-28", True)]
+
+
+def test_load_risk_free_history_downloads_again_when_the_cache_starts_too_late():
+    late = yields(["2026-10-12", "2026-10-13"], [4.05, 4.06])
+    tdm = FakeYieldsManager(cached=late, downloaded=EARLY)
+    assert load_risk_free_history(tdm, FIRST_RF_DATE) is EARLY
+    assert [use_cache for _, _, use_cache in tdm.calls] == [True, False]
+
+
+def test_load_risk_free_history_with_refresh_downloads_once():
+    tdm = FakeYieldsManager(cached=EARLY, downloaded=EARLY)
+    load_risk_free_history(tdm, FIRST_RF_DATE, refresh_data=True)
+    assert [use_cache for _, _, use_cache in tdm.calls] == [False]
+
+
+@pytest.mark.parametrize(
+    "downloaded",
+    [
+        yields([], []),  # Massive.com answered with no rows.
+        yields(["2026-10-12", "2026-10-13"], [4.05, 4.06]),  # Nothing earlier.
+        yields(["2026-10-09"], [np.nan]),  # No 3-month yield.
+    ],
+)
+def test_load_risk_free_history_without_a_yield_before_the_first_date_raises(downloaded):
+    tdm = FakeYieldsManager(cached=None, downloaded=downloaded)
+    with pytest.raises(ValueError, match="yield_3_month.*before 2026-10-12"):
+        load_risk_free_history(tdm, FIRST_RF_DATE)

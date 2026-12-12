@@ -24,7 +24,7 @@ Conventions:
   vector and the sample covariance matrix (ddof = 1) are estimated from the
   prices given to from_prices() (about one year of daily data in the
   pipeline), so they are noisy.
-- The risk-free rate is daily, in percent (the annual 3-month T-bill rate /
+- The risk-free rate is daily, in percent (the annual 3-month Treasury yield /
   TRADING_DAYS_PER_YEAR).
 - Annualization is arithmetic: return × 252 and volatility × √252, so the
   annualized Sharpe ratio, (annual return − annual risk-free rate) / annual

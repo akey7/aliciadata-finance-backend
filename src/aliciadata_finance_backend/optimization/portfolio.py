@@ -11,24 +11,31 @@ PortfolioProblem.portfolio_stats().
 The numerical optimizations use SciPy's SLSQP, start from equal weights, and
 work in daily units (percent per day, daily risk-free rate). The maximum
 return portfolio has an exact solution, so it needs no solver.
+
+The risk-free rate is the 3-month U.S. Treasury yield from Massive.com's
+treasury yields (/fed/v1/treasury-yields, column RISK_FREE_SERIES),
+downloaded by TickerDownloadManager.get_treasury_yields(). It is the
+constant-maturity yield on a bond-equivalent basis, annualized, in percent.
 """
 
-import os
-import datetime
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-import pandas_datareader as web
 from aliciadata_finance_backend.optimization.problem import (
     TRADING_DAYS_PER_YEAR,
     PortfolioProblem,
 )
-from aliciadata_finance_backend.storage.layout import ensure_parent_dir
 
-# Calendar days of DTB3 history downloaded before the earliest optimization
-# date. FRED leaves DTB3 empty on bond-market holidays, so the last rate
-# before a date can be several days older than it; two weeks always contains
-# one.
+# Where the risk-free rate comes from: the provider, and the column of its
+# treasury yields (TickerDownloadManager.TREASURY_YIELD_COLUMNS) that is used.
+# Both are written next to the rate in the metadata files.
+RISK_FREE_SOURCE = "massive"
+RISK_FREE_SERIES = "yield_3_month"
+
+# Calendar days of treasury yield history downloaded before the earliest
+# optimization date. Yields are not published on bond-market holidays, so
+# the last rate before a date can be several days older than it; two weeks
+# always contains one.
 RISK_FREE_HISTORY_MARGIN_DAYS = 14
 
 
@@ -197,55 +204,67 @@ def efficient_frontier(
 
 def latest_risk_free_rate(tb3m_df) -> dict:
     """
-    Pick the most recent valid 3-month T-bill rate from FRED DTB3 data and
-    convert it to the daily rate used by the optimizer. Pure function.
+    Pick the most recent valid 3-month Treasury yield (column
+    RISK_FREE_SERIES) and convert it to the daily rate used by the
+    optimizer. Pure function.
 
-    FRED leaves DTB3 empty on bond-market holidays (e.g. Columbus Day), which
-    pandas reads as NaN; those rows are skipped so a holiday never turns the
-    risk-free rate (and with it every Sharpe ratio) into NaN.
+    A missing value (NaN) is skipped, so a gap never turns the risk-free
+    rate (and with it every Sharpe ratio) into NaN.
 
     Parameters
     ----------
     tb3m_df : pd.DataFrame
-        FRED DTB3 data: a DatetimeIndex and a "DTB3" column holding the
-        annualized rate in percent. Any row order.
+        Treasury yields, as returned by
+        TickerDownloadManager.get_treasury_yields(): a DatetimeIndex (the
+        observation date) and a RISK_FREE_SERIES column holding the
+        annualized yield in percent. Other columns are ignored. Any row
+        order.
 
     Returns
     -------
     dict[str, float | str]
         risk_free_rate (annualized, percent), daily_risk_free_rate
-        (risk_free_rate / TRADING_DAYS_PER_YEAR, percent per day), and
-        risk_free_rate_date (the observation date as a timestamp string).
+        (risk_free_rate / TRADING_DAYS_PER_YEAR, percent per day),
+        risk_free_rate_date (the observation date as a timestamp string,
+        such as "2026-10-08 00:00:00"), source (RISK_FREE_SOURCE), and series
+        (RISK_FREE_SERIES).
 
     Raises
     ------
     ValueError
-        If there is no non-missing DTB3 value.
+        If there is no non-missing value of RISK_FREE_SERIES.
     """
-    valid = tb3m_df.dropna(subset=["DTB3"]).sort_index(ascending=False)
+    valid = tb3m_df.dropna(subset=[RISK_FREE_SERIES]).sort_index(ascending=False)
     if valid.empty:
-        raise ValueError("No non-missing DTB3 (3-month T-bill) rate in the data.")
-    risk_free_rate = float(valid.iloc[0]["DTB3"])
+        raise ValueError(
+            f"No non-missing {RISK_FREE_SERIES} (3-month Treasury yield) in the data."
+        )
+    risk_free_rate = float(valid.iloc[0][RISK_FREE_SERIES])
     return {
         "risk_free_rate": risk_free_rate,
         "daily_risk_free_rate": risk_free_rate / TRADING_DAYS_PER_YEAR,
         "risk_free_rate_date": str(valid.index[0]),
+        "source": RISK_FREE_SOURCE,
+        "series": RISK_FREE_SERIES,
     }
 
 
 def risk_free_rate_before(tb3m_df, cutoff) -> dict:
     """
-    The most recent valid 3-month T-bill rate dated strictly before cutoff,
-    in the form of latest_risk_free_rate(). A rate observed on the cutoff
-    itself is excluded: FRED publishes DTB3 with a lag, so it may not have
-    been available at that day's close. Every optimization uses this rule,
-    live and backtest alike, so a result does not depend on the day the
-    backend ran. Pure function.
+    The most recent valid 3-month Treasury yield dated strictly before
+    cutoff, in the form of latest_risk_free_rate(). A yield observed on the
+    cutoff itself is excluded: yields are published with a lag, so it may
+    not have been available at that day's close. Every optimization uses
+    this rule, live and backtest alike. Pure function.
+
+    A yield dated before the cutoff can still be published after a run on
+    the cutoff's evening: such a run uses an older yield than a later re-run
+    of the same date, whose download includes it.
 
     Parameters
     ----------
     tb3m_df : pd.DataFrame
-        FRED DTB3 data, as for latest_risk_free_rate().
+        Treasury yields, as for latest_risk_free_rate().
 
     cutoff : pd.Timestamp
         The optimization date. Any time of day is dropped.
@@ -258,77 +277,30 @@ def risk_free_rate_before(tb3m_df, cutoff) -> dict:
     Raises
     ------
     ValueError
-        If there is no non-missing DTB3 value before cutoff.
+        If there is no non-missing value of RISK_FREE_SERIES before cutoff.
     """
     return latest_risk_free_rate(tb3m_df[tb3m_df.index.normalize() < cutoff.normalize()])
 
 
 def has_rate_before(tb3m_df: pd.DataFrame, first_date: pd.Timestamp) -> bool:
     """
-    Whether tb3m_df has a non-missing DTB3 rate dated strictly before
-    first_date, so that risk_free_rate_before(tb3m_df, first_date) succeeds.
-    Pure function.
+    Whether tb3m_df has a non-missing RISK_FREE_SERIES value dated strictly
+    before first_date, so that risk_free_rate_before(tb3m_df, first_date)
+    succeeds. False when the column is absent. Pure function.
     """
-    valid = tb3m_df.dropna(subset=["DTB3"])
+    if RISK_FREE_SERIES not in tb3m_df.columns:
+        return False
+    valid = tb3m_df.dropna(subset=[RISK_FREE_SERIES])
     return bool((valid.index.normalize() < first_date.normalize()).any())
 
 
-def get_risk_free_rate_history(dm, first_date: pd.Timestamp) -> pd.DataFrame:
+def risk_free_history_start(first_date: pd.Timestamp) -> str:
     """
-    Finds the 3-month U.S. treasury bill rates (FRED DTB3) from
-    RISK_FREE_HISTORY_MARGIN_DAYS calendar days before first_date until
-    today, from which every optimization takes the rate available at its
-    date (see risk_free_rate_before()). first_date is the earliest
-    optimization date that needs a rate, normally the backtest's first
-    rebalance; the margin makes sure a rate dated before it exists even when
-    it follows bond-market holidays and a weekend.
-
-    Caches the rates in input/Risk Free Rate History YYYY-MM-DD.csv (today's
-    date) so that repeated calls on the same day do not download again. A
-    cached file with no valid rate before first_date (for example, one
-    written by an earlier run that needed less history) is ignored and
-    replaced. The input/ folder is created when the cache is written, if it
-    does not exist yet.
-
-    Parameters
-    ----------
-    dm : DateManager
-        Supplies today's date for the cache file name.
-
-    first_date : pd.Timestamp
-        The earliest optimization date. Any time of day is ignored.
-
-    Returns
-    -------
-    pd.DataFrame
-        A DatetimeIndex and a "DTB3" column holding the annualized rate in
-        percent, empty on days with no published rate.
-
-    Raises
-    ------
-    ValueError
-        If FRED returns no valid DTB3 rate dated before first_date. Nothing
-        is cached then.
+    The first observation date, YYYY-MM-DD, of the treasury yields to
+    download for optimizations from first_date on:
+    RISK_FREE_HISTORY_MARGIN_DAYS calendar days before it, so that a yield
+    dated before it exists even after bond-market holidays and a weekend.
+    Pure function.
     """
-    today_date = dm.get_today_date()
-    history_filename = os.path.join("input", f"Risk Free Rate History {today_date}.csv")
-    if os.path.exists(history_filename):
-        print("Reading risk-free rate history cache...")
-        tb3m_df = pd.read_csv(history_filename, index_col=0, parse_dates=True)
-        if has_rate_before(tb3m_df, first_date):
-            return tb3m_df
-        print(
-            "Cached risk-free rate history has no rate before "
-            f"{first_date.date()}; downloading again..."
-        )
-    end_date = datetime.datetime.now()
-    margin = pd.Timedelta(days=RISK_FREE_HISTORY_MARGIN_DAYS)
-    start_date = first_date.normalize() - margin
-    tb3m_df = web.DataReader("DTB3", "fred", start_date, end_date)
-    if not has_rate_before(tb3m_df, first_date):
-        raise ValueError(
-            "No non-missing DTB3 (3-month T-bill) rate dated before "
-            f"{first_date.date()} in the data."
-        )
-    tb3m_df.to_csv(ensure_parent_dir(history_filename))
-    return tb3m_df
+    start = first_date.normalize() - pd.Timedelta(days=RISK_FREE_HISTORY_MARGIN_DAYS)
+    return start.strftime("%Y-%m-%d")

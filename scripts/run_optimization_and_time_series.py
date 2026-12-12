@@ -68,11 +68,9 @@ from aliciadata_finance_backend.memory_usage import (
     read_peak_memory_json,
     write_peak_memory_json,
 )
-from aliciadata_finance_backend.optimization.portfolio import (
-    get_risk_free_rate_history,
-)
 from aliciadata_finance_backend.pipeline import (
     PRICE_DOWNLOAD_FOLDER,
+    load_risk_free_history,
     run_pipeline,
     upload_folders,
 )
@@ -127,8 +125,9 @@ def parse_args() -> argparse.Namespace:
         "--refresh-data",
         action="store_true",
         help=(
-            "Download prices (and the exogenous variables and ticker details) "
-            "again even if today's download is cached. With --past-days, "
+            "Download prices (and the exogenous variables, ticker details, and "
+            "treasury yields) again even if today's download is cached. With "
+            "--past-days, "
             "applies to the backfill's one download."
         ),
     )
@@ -308,7 +307,7 @@ def run_backfill_mode(args: argparse.Namespace, config: ModelingConfig) -> int:
         dm=dm,
         refresh_data=args.refresh_data,
         sessions_getter=nyse_sessions_ending,
-        risk_free_history_getter=get_risk_free_rate_history,
+        risk_free_history_getter=load_risk_free_history,
         exogenous_symbols=config.exogenous_symbols,
     )
     log_path = backfill_log_path(started)

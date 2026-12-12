@@ -38,7 +38,9 @@ Order of operations:
    retrained. Metrics on those forecasts are written next to it as
    all_forecasts_metadata.yml.
 3. Optimization: on the last PortfolioBacktestConfig.training_window_closes
-   sessions, with the last DTB3 rate dated before the as-of date, written to
+   sessions, with the last 3-month Treasury yield (Massive.com's
+   yield_3_month, load_risk_free_history()) dated before the as-of date as
+   the risk-free rate, written to
    output/portfolio_optimization/<as-of date>/. Its invariants are checked
    before the files are written, and the written .h5 and .yml files are read
    back and checked against each other before any upload.
@@ -114,7 +116,9 @@ from aliciadata_finance_backend.optimization.backtest import (
     write_backtest_metadata,
 )
 from aliciadata_finance_backend.optimization.portfolio import (
-    get_risk_free_rate_history,
+    RISK_FREE_SERIES,
+    has_rate_before,
+    risk_free_history_start,
     risk_free_rate_before,
 )
 from aliciadata_finance_backend.optimization.workflow import (
@@ -317,6 +321,70 @@ def load_exogenous(
     return exogenous_df
 
 
+# The folder of the treasury yields cache, from which the risk-free rate is
+# taken (TickerDownloadManager.get_treasury_yields()).
+TREASURY_YIELDS_FOLDER = "input"
+
+
+def load_risk_free_history(
+    tdm: TickerDownloadManager,
+    first_date: pd.Timestamp,
+    *,
+    refresh_data: bool = False,
+) -> pd.DataFrame:
+    """
+    Get the daily U.S. Treasury yields from which every optimization of a
+    run takes its risk-free rate (portfolio.risk_free_rate_before()),
+    reaching back before first_date, the run's earliest optimization date
+    (normally the backtest's first rebalance).
+
+    1. Today's cached yields in TREASURY_YIELDS_FOLDER, or a new download
+       from portfolio.risk_free_history_start(first_date) until today
+       (TickerDownloadManager.get_treasury_yields()).
+    2. If they have no 3-month yield dated before first_date (a cache
+       written by a run that needed less history), they are downloaded
+       again once.
+
+    Parameters
+    ----------
+    tdm : TickerDownloadManager
+        Downloads and caches the yields.
+
+    first_date : pd.Timestamp
+        The earliest optimization date. Any time of day is ignored.
+
+    refresh_data : bool, optional
+        If True, download even if today's file is cached.
+
+    Returns
+    -------
+    pd.DataFrame
+        As returned by TickerDownloadManager.get_treasury_yields().
+
+    Raises
+    ------
+    ValueError
+        If no 3-month yield is dated before first_date, including when
+        Massive.com returned no yields at all.
+    """
+    start = risk_free_history_start(first_date)
+    history = tdm.get_treasury_yields(
+        TREASURY_YIELDS_FOLDER, start, use_cache=not refresh_data
+    )
+    if not has_rate_before(history, first_date) and not refresh_data:
+        print(
+            "Cached treasury yields have no 3-month yield before "
+            f"{first_date.date()}; downloading again."
+        )
+        history = tdm.get_treasury_yields(TREASURY_YIELDS_FOLDER, start, use_cache=False)
+    if not has_rate_before(history, first_date):
+        raise ValueError(
+            f"No non-missing {RISK_FREE_SERIES} (3-month Treasury yield) dated "
+            f"before {first_date.date()} from Massive.com."
+        )
+    return history
+
+
 # The cache of the Massive.com details (name, type, and market) of the
 # tickers and exogenous variables, from which ticker_names.yml is built.
 TICKER_DETAILS_FOLDER = os.path.join("input", "ticker_information")
@@ -500,9 +568,7 @@ def run_pipeline(
     tdm: TickerDownloadManager | None = None,
     trainer: ForecastTrainer | None = None,
     uploader: Uploader | None = None,
-    risk_free_history_getter: Callable[
-        [DateManager, pd.Timestamp], pd.DataFrame
-    ] = get_risk_free_rate_history,
+    risk_free_history_getter: Callable[..., pd.DataFrame] = load_risk_free_history,
     sessions_getter: Callable[
         [pd.Timestamp, int], pd.DatetimeIndex
     ] = nyse_sessions_ending,
@@ -541,9 +607,9 @@ def run_pipeline(
         retrained. Only a change to the models' code needs this flag.
 
     refresh_data : bool, optional
-        If True, download prices (and the exogenous variables and ticker
-        details) again even if today's download is cached.
-        Even when False, a cached download with fewer than
+        If True, download prices (and the exogenous variables, ticker
+        details, and treasury yields) again even if today's download is
+        cached. Even when False, a cached download with fewer than
         required_sessions() sessions up to the as-of date (e.g. one written
         before the ARIMA window grew, or too short for a past as_of_date) is
         downloaded again once.
@@ -573,6 +639,9 @@ def run_pipeline(
     tdm, trainer, uploader, risk_free_history_getter, sessions_getter, dm : optional
         Dependencies, defaulting to the real implementations. Tests pass
         doubles here to avoid network, S3, and model training.
+        risk_free_history_getter is called as
+        risk_free_history_getter(tdm, first_date, refresh_data=...), like
+        load_risk_free_history().
 
     output_root : str, optional
         Root of the local output folder. Defaults to "output".
@@ -589,7 +658,7 @@ def run_pipeline(
     cache_date : str, optional
         A fixed "today", YYYY-MM-DD, for the default DateManager (and so for
         the default TickerDownloadManager), which names the price and
-        risk-free rate caches in input/. A backfill passes the day it
+        treasury yield caches in input/. A backfill passes the day it
         downloaded on, so every one of its runs reads those files. Ignored
         for any dependency passed in. Defaults to None, the current date.
 
@@ -758,7 +827,9 @@ def run_pipeline(
     # the backtest's first rebalance, the earliest optimization date, which
     # is the close that ends the first training window.
     backtest_prices = last_n_sessions(wide_df, backtest_sessions)
-    tb3m_df = risk_free_history_getter(dm, first_rebalance_date(wide_df, bt_config))
+    tb3m_df = risk_free_history_getter(
+        tdm, first_rebalance_date(wide_df, bt_config), refresh_data=refresh_data
+    )
     risk_free_rate_data = risk_free_rate_before(tb3m_df, wide_df.index[-1])
     print(risk_free_rate_data)
     optimization_prices = last_n_sessions(wide_df, bt_config.training_window_closes)

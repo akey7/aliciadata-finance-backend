@@ -10,8 +10,9 @@ from aliciadata_finance_backend.storage.layout import ensure_parent_dir
 class TickerDownloadManager:
     """
     Instances of this class manage downloading ticker data from the Massive
-    API over a given range of trading days, and the tickers' names and types
-    (get_ticker_details()).
+    API over a given range of trading days, the tickers' names and types
+    (get_ticker_details()), and the daily U.S. Treasury yields, from which
+    the risk-free rate is taken (get_treasury_yields()).
     """
 
     def __init__(self, download_folder_name=".", tickers=None, dm=None):
@@ -298,6 +299,106 @@ class TickerDownloadManager:
                 df["ticker"], df["name"], df["type"], df["market"]
             )
         }
+
+    # Maturities of Massive.com's treasury yields (/fed/v1/treasury-yields),
+    # the columns of the treasury yields cache (see get_treasury_yields()).
+    TREASURY_YIELD_COLUMNS = [
+        "yield_1_month",
+        "yield_3_month",
+        "yield_6_month",
+        "yield_1_year",
+        "yield_2_year",
+        "yield_3_year",
+        "yield_5_year",
+        "yield_7_year",
+        "yield_10_year",
+        "yield_20_year",
+        "yield_30_year",
+    ]
+
+    def download_treasury_yields(self, date_from: str, date_to: str) -> pd.DataFrame:
+        """
+        Gets the daily U.S. Treasury yields from Massive.com
+        (/fed/v1/treasury-yields, RESTClient.list_treasury_yields()) dated
+        from date_from to date_to, inclusive. The client follows the pages
+        itself.
+
+        A day with no published yields has no row: weekends, bond-market
+        holidays, and recent days not yet published (Massive.com answers a
+        request for those with no results, not an error).
+
+        Parameters
+        ----------
+        date_from, date_to : str
+            The first and last observation dates, YYYY-MM-DD.
+
+        Returns
+        -------
+        pd.DataFrame
+            A DatetimeIndex named "date" (the observation date), sorted
+            ascending, and one float column per name in
+            TREASURY_YIELD_COLUMNS, holding the annualized yield in percent
+            (4.38 means 4.38 % per year); NaN where Massive.com gives none.
+            Empty if Massive.com returned no rows.
+        """
+        rows = [
+            {"date": y.date, **{c: getattr(y, c) for c in self.TREASURY_YIELD_COLUMNS}}
+            for y in self.massive_client.list_treasury_yields(
+                date_gte=date_from, date_lte=date_to, limit=50000
+            )
+        ]
+        df = pd.DataFrame(rows, columns=["date"] + self.TREASURY_YIELD_COLUMNS)
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.set_index("date").sort_index().astype(float)
+        print(
+            f"Treasury yields: {len(df)} day(s) from {date_from} to {date_to} "
+            "downloaded."
+        )
+        return df
+
+    def get_treasury_yields(
+        self, folder_name: str, date_from: str, use_cache: bool = True
+    ) -> pd.DataFrame:
+        """
+        Retrieve the daily U.S. Treasury yields from date_from until today
+        (see DateManager's today), as download_treasury_yields() returns
+        them; the risk-free rate is taken from them.
+
+        They are cached in folder_name (normally input/), in a file named
+        "Treasury Yields YYYY-MM-DD.csv" using today's date, like the price
+        downloads. A cache file without every column of
+        TREASURY_YIELD_COLUMNS is not used. An empty download is not
+        cached. The cache may start later than date_from (written by a run
+        that needed less history); the caller checks. The folder is created
+        when the file is written.
+
+        Parameters
+        ----------
+        folder_name : str
+            Folder of the cache file.
+
+        date_from : str
+            The first observation date to download, YYYY-MM-DD.
+
+        use_cache : bool
+            If True and today's cache file exists, read it instead of calling
+            the API; otherwise download and write it.
+
+        Returns
+        -------
+        pd.DataFrame
+            As returned by download_treasury_yields().
+        """
+        today = self.dm.get_today_date()
+        filename = os.path.join(folder_name, f"Treasury Yields {today}.csv")
+        if use_cache and os.path.exists(filename):
+            cached = pd.read_csv(filename, index_col="date", parse_dates=True)
+            if all(c in cached.columns for c in self.TREASURY_YIELD_COLUMNS):
+                return cached
+        df = self.download_treasury_yields(date_from, today)
+        if not df.empty:
+            df.to_csv(ensure_parent_dir(filename))
+        return df
 
     def _latest(
         self, symbols: list[str], filename: str, days_in_past: int, use_cache: bool
