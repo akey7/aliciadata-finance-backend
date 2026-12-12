@@ -1,6 +1,7 @@
 """
 Unit tests for the download cache in
-aliciadata_finance_backend.data.ticker_download_manager.
+aliciadata_finance_backend.data.ticker_download_manager: prices, ticker
+details, and treasury yields.
 
 In-memory only. The manager is built without its constructor (so no API
 client is created), the Massive.com download is replaced by a fake, and files
@@ -223,3 +224,102 @@ def test_download_ticker_details_keeps_name_type_and_market_per_symbol():
         {"ticker": "I:SPX", "name": "Standard & Poor's 500", "type": "", "market": "indices"},
         {"ticker": "NVDA", "name": "", "type": "", "market": ""},
     ]
+
+
+# Treasury yields (the risk-free rate)
+
+
+class FakeTreasuryYield:
+    """Shaped like massive's TreasuryYield: a date and one field per maturity."""
+
+    def __init__(self, date, **yields):
+        self.date = date
+        for column in TickerDownloadManager.TREASURY_YIELD_COLUMNS:
+            setattr(self, column, yields.get(column))
+
+
+class FakeYieldsClient:
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls: list[dict] = []
+
+    def list_treasury_yields(self, **kwargs):
+        self.calls.append(kwargs)
+        # Like the real client: an iterator, newest first by default.
+        return iter(self.rows)
+
+
+YIELD_ROWS = [
+    FakeTreasuryYield("2026-10-13", yield_3_month=4.06, yield_10_year=4.5),
+    FakeTreasuryYield("2026-10-09", yield_3_month=4.07, yield_10_year=4.4),
+    # A day with no 3-month yield.
+    FakeTreasuryYield("2026-10-08", yield_10_year=4.3),
+]
+
+
+def make_manager_with_yields(rows) -> TickerDownloadManager:
+    tdm = TickerDownloadManager.__new__(TickerDownloadManager)
+    tdm.dm = FakeDateManager()
+    tdm.massive_client = FakeYieldsClient(rows)
+    return tdm
+
+
+def test_download_treasury_yields_requests_the_range_and_builds_a_frame():
+    tdm = make_manager_with_yields(YIELD_ROWS)
+    df = tdm.download_treasury_yields("2026-09-28", TODAY)
+    assert tdm.massive_client.calls == [
+        {"date_gte": "2026-09-28", "date_lte": TODAY, "limit": 50000}
+    ]
+    assert list(df.columns) == TickerDownloadManager.TREASURY_YIELD_COLUMNS
+    assert isinstance(df.index, pd.DatetimeIndex)
+    assert df.index.name == "date"
+    assert list(df.index) == list(pd.to_datetime(["2026-10-08", "2026-10-09", "2026-10-13"]))
+    assert df.loc["2026-10-09", "yield_3_month"] == 4.07
+    assert pd.isna(df.loc["2026-10-08", "yield_3_month"])
+    assert pd.isna(df.loc["2026-10-13", "yield_1_month"])
+    # The format the metadata files write the observation date in.
+    assert str(df.index[1]) == "2026-10-09 00:00:00"
+
+
+def test_download_treasury_yields_with_no_rows_is_empty():
+    df = make_manager_with_yields([]).download_treasury_yields("2026-09-28", TODAY)
+    assert df.empty
+    assert list(df.columns) == TickerDownloadManager.TREASURY_YIELD_COLUMNS
+
+
+def test_get_treasury_yields_downloads_caches_and_reads_back(tmp_path):
+    folder = str(tmp_path / "input")
+    tdm = make_manager_with_yields(YIELD_ROWS)
+    downloaded = tdm.get_treasury_yields(folder, "2026-09-28")
+    assert os.path.exists(os.path.join(folder, f"Treasury Yields {TODAY}.csv"))
+    cached = tdm.get_treasury_yields(folder, "2026-09-28")
+    assert len(tdm.massive_client.calls) == 1
+    pd.testing.assert_frame_equal(cached, downloaded, check_freq=False)
+    assert pd.isna(cached.loc["2026-10-08", "yield_3_month"])
+
+
+def test_get_treasury_yields_without_cache_downloads_again(tmp_path):
+    folder = str(tmp_path / "input")
+    tdm = make_manager_with_yields(YIELD_ROWS)
+    tdm.get_treasury_yields(folder, "2026-09-28")
+    tdm.get_treasury_yields(folder, "2026-09-28", use_cache=False)
+    assert len(tdm.massive_client.calls) == 2
+
+
+def test_get_treasury_yields_ignores_a_cache_without_the_yield_columns(tmp_path):
+    folder = tmp_path / "input"
+    folder.mkdir()
+    pd.DataFrame({"DTB3": [4.0]}, index=pd.Index(["2026-10-09"], name="date")).to_csv(
+        folder / f"Treasury Yields {TODAY}.csv"
+    )
+    tdm = make_manager_with_yields(YIELD_ROWS)
+    df = tdm.get_treasury_yields(str(folder), "2026-09-28")
+    assert len(tdm.massive_client.calls) == 1
+    assert "yield_3_month" in df.columns
+
+
+def test_get_treasury_yields_does_not_cache_an_empty_download(tmp_path):
+    folder = str(tmp_path / "input")
+    tdm = make_manager_with_yields([])
+    assert tdm.get_treasury_yields(folder, "2026-09-28").empty
+    assert not os.path.exists(os.path.join(folder, f"Treasury Yields {TODAY}.csv"))

@@ -34,7 +34,7 @@ Options:
 | --- | --- |
 | `--no-upload` | Write the `output/` files but upload nothing. Use this to check a run without touching any bucket. |
 | `--retrain-arima` | Retrain the ARIMA and ARIMAX models even if forecasts for the as-of date are cached. Without it, cached forecasts are retrained anyway when their rows do not match the data (for example after `time_series_models.evaluation_window_length` changes), or when the settings saved next to them in `all_forecasts_settings.yml` differ from the current ones (`training_window_length`, `exogenous_variables`) or are missing, as for forecasts cached before that file was added. Forecasts cached before ARIMAX was added are retrained automatically too. The flag is still needed after a change to the models' code that leaves the settings unchanged. |
-| `--refresh-data` | Download prices (and the exogenous variables and ticker details) again even if today's download is cached. |
+| `--refresh-data` | Download prices (and the exogenous variables, ticker details, and Treasury yields) again even if today's download is cached. |
 | `--workers N` | Number of worker processes for ARIMA and ARIMAX training (one pool for both). Defaults to half the logical CPUs (for example 8 on a 16-thread Intel CPU, 5 on a 10-core M4). `--workers 1` trains everything in one process. The forecasts do not depend on this setting. |
 | `--config PATH` | Model settings file to use instead of `config/modeling_and_optimization.yml` (see below). |
 | `--as-of YYYY-MM-DD` | Run for a past NYSE session, as if the price data ended that day: later prices are cut off before any step uses them, and the results are written to, and uploaded under, that date's folder, replacing any files already there. The date must be a session in the price data; the download is lengthened to cover the sessions after it. Defaults to the latest session, and giving the latest session is the same as leaving it out. |
@@ -186,7 +186,7 @@ Dependabot (`.github/dependabot.yml`) checks for updates weekly and opens pull r
 
 Here are the keys the scripts need to function:
 
-1. `MASSIVE_API_KEY`: Key to Massive.com API for stock and index data. Obtain from API provider.
+1. `MASSIVE_API_KEY`: Key to Massive.com API for stock and index data, ticker details, and the daily Treasury yields (the risk-free rate; your Massive.com plan must include its `/fed/v1/treasury-yields` endpoint). Obtain from API provider.
 
 2. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_S3`: key id, secret key, region, and endpoint of the Garage S3 server on the frontend's Hetzner VPS (see "Deployment" in [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md#deployment)). These are boto3's standard names. The key needs read/write/delete permission on the bucket. `AWS_DEFAULT_REGION` must equal the region Garage is configured with (its `s3_region` setting), or Garage rejects the request signatures. `AWS_ENDPOINT_URL_S3` is the base URL of Garage's S3 API (for example `https://<s3-host>`), with no bucket name in its host and no path; the uploader refuses to run otherwise. Obtain the key from Garage (a key with access to the bucket) and the endpoint and region from the VPS's configuration.
 

@@ -50,7 +50,7 @@ TICKER_NAMES_FILENAME = "ticker_names.yml"
 # The version of docs/INTERFACE_CONTRACT.md that the uploaded files follow,
 # written to every metadata file as contract_version. A test checks that it
 # equals the version in that file, so bump both together.
-CONTRACT_VERSION = 56
+CONTRACT_VERSION = 57
 
 BACKFILL = "backfill"
 

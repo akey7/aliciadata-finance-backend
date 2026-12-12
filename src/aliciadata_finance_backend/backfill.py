@@ -11,8 +11,8 @@ How it avoids repeated downloads and look-ahead:
    date, and checks before any run that every ticker has every session and
    close that the runs need (check_backfill_prices()), so a gap fails the
    backfill early instead of one day at a time. It downloads the exogenous
-   variables over the same range, once, fills the risk-free rate cache
-   back to before the oldest date's first rebalance, and downloads the
+   variables over the same range, once, fills the treasury yield cache (the
+   risk-free rate) back to before the oldest date's first rebalance, and downloads the
    tickers' names and types once. The caches in input/
    are named by the day the backfill started; every run reads
    them with that day pinned (pipeline.run_pipeline(cache_date=...)), even
@@ -200,8 +200,9 @@ def prepare_backfill(
     3. The exogenous variables over the same range (pipeline.load_exogenous(),
        which prints any missing sessions and fails if a variable has none of
        them), cached apart from the prices.
-    4. The risk-free rate history, back to before the oldest date's first
-       rebalance, the earliest optimization date of the whole backfill.
+    4. The treasury yields the risk-free rate comes from, back to before
+       the oldest date's first rebalance, the earliest optimization date of
+       the whole backfill.
     5. The names of the tickers and the exogenous variables
        (pipeline.load_ticker_names(), which warns about any it cannot
        name fully). They are today's, so every backfilled date gets the same
@@ -219,18 +220,21 @@ def prepare_backfill(
         The settings every run will use.
 
     tdm : TickerDownloadManager
-        Downloads and caches the prices and the ticker details.
+        Downloads and caches the prices, the exogenous variables, the
+        ticker details, and the treasury yields.
 
     dm : DateManager
-        Passed to risk_free_history_getter for its cache.
+        Names the day the caches were written, in the printed summary.
 
     refresh_data : bool
-        If True, download prices (and the exogenous variables and ticker
-        details) even if today's download is cached.
+        If True, download prices (and the exogenous variables, ticker
+        details, and treasury yields) even if today's download is cached.
 
     sessions_getter, risk_free_history_getter : callables
         data.date_manager.nyse_sessions_ending() and
-        optimization.portfolio.get_risk_free_rate_history(), or test doubles.
+        pipeline.load_risk_free_history(), or test doubles;
+        risk_free_history_getter is called as
+        risk_free_history_getter(tdm, first_date, refresh_data=...).
 
     exogenous_symbols : tuple[str, ...]
         The exogenous variables' symbols (ModelingConfig.exogenous_symbols).
@@ -276,7 +280,9 @@ def prepare_backfill(
     )
     dates = backfill_dates(wide_df.index, past_days)
     oldest_prices = sessions_through(wide_df, dates[0])
-    risk_free_history_getter(dm, first_rebalance_date(oldest_prices, bt_config))
+    risk_free_history_getter(
+        tdm, first_rebalance_date(oldest_prices, bt_config), refresh_data=refresh_data
+    )
     load_ticker_names(tdm, exogenous_symbols, refresh_data=refresh_data)
     print(
         f"Backfilling {len(dates)} date(s), {dates[0]:%Y-%m-%d} to "

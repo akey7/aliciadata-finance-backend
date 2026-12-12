@@ -129,10 +129,14 @@ class FakeTickerDownloadManager:
 class RecordingRiskFree:
     def __init__(self):
         self.calls: list[pd.Timestamp] = []
+        self.refresh: list[bool] = []
 
-    def __call__(self, dm, first_date):
+    def __call__(self, tdm, first_date, *, refresh_data=False):
         self.calls.append(first_date)
-        return pd.DataFrame({"DTB3": [4.0]}, index=[first_date - pd.Timedelta(days=1)])
+        self.refresh.append(refresh_data)
+        return pd.DataFrame(
+            {"yield_3_month": [4.0]}, index=[first_date - pd.Timedelta(days=1)]
+        )
 
 
 def prepare(tdm, risk_free=None, refresh_data=False):
@@ -236,6 +240,17 @@ def test_prepare_downloads_once_and_warms_the_risk_free_cache_for_the_oldest():
     assert dates == list(wide.index[-PAST_DAYS:].normalize())
     oldest = wide[wide.index.normalize() <= dates[0]]
     assert risk_free.calls == [first_rebalance_date(oldest, BT_CONFIG)]
+    assert risk_free.refresh == [False]
+
+
+def test_prepare_passes_refresh_to_the_risk_free_history():
+    risk_free = RecordingRiskFree()
+    prepare(
+        FakeTickerDownloadManager(make_long_prices(n_sessions=DOWNLOAD)),
+        risk_free,
+        refresh_data=True,
+    )
+    assert risk_free.refresh == [True]
 
 
 def test_prepare_downloads_again_once_when_the_cache_is_too_short():

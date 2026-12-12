@@ -37,6 +37,7 @@ from aliciadata_finance_backend.optimization.backtest import (
     write_backtest_metadata,
 )
 from aliciadata_finance_backend.optimization.portfolio import (
+    RISK_FREE_SERIES,
     OptimizationError,
     risk_free_rate_before,
 )
@@ -70,9 +71,10 @@ def make_prices(n_sessions: int = N_SESSIONS, seed: int = 3) -> pd.DataFrame:
 
 
 def make_rates(n_sessions: int = N_SESSIONS) -> pd.DataFrame:
-    # Starts before the prices and ends after them, like a real FRED download.
+    # Starts before the prices and ends after them, like a real treasury yield
+    # download (TickerDownloadManager.get_treasury_yields()).
     dates = pd.bdate_range("2024-12-02", periods=n_sessions + 40)
-    return pd.DataFrame({"DTB3": np.linspace(3.0, 5.0, len(dates))}, index=dates)
+    return pd.DataFrame({RISK_FREE_SERIES: np.linspace(3.0, 5.0, len(dates))}, index=dates)
 
 
 def fixed_optimizer(problem: PortfolioProblem) -> np.ndarray:
@@ -195,7 +197,7 @@ def test_changing_rates_dated_on_or_after_a_rebalance_leaves_its_weights_unchang
     original = run(prices, rates)
     second_date = original.rebalances[1].date.normalize()
     changed = rates.copy()
-    changed.loc[changed.index >= second_date, "DTB3"] = 50.0
+    changed.loc[changed.index >= second_date, RISK_FREE_SERIES] = 50.0
     result = run(prices, changed)
     np.testing.assert_array_equal(
         result.max_sharpe.target_weights[:2], original.max_sharpe.target_weights[:2]
@@ -213,7 +215,9 @@ def test_each_rebalance_uses_the_rate_of_the_day_before():
     for i, record in enumerate(result.rebalances):
         previous_day = prices.index[TRAINING_RETURNS + i * INTERVAL - 1].normalize()
         assert record.risk_free_rate_date == previous_day
-        assert record.annual_risk_free_rate == pytest.approx(rates.loc[previous_day, "DTB3"])
+        assert record.annual_risk_free_rate == pytest.approx(
+            rates.loc[previous_day, RISK_FREE_SERIES]
+        )
     assert len({record.annual_risk_free_rate for record in result.rebalances}) == N_REBALANCES
 
 
@@ -222,7 +226,7 @@ def test_a_missing_rate_uses_the_last_published_one():
     rates = make_rates()
     day_before = prices.index[TRAINING_RETURNS - 1].normalize()
     two_days_before = prices.index[TRAINING_RETURNS - 2].normalize()
-    rates.loc[day_before, "DTB3"] = np.nan
+    rates.loc[day_before, RISK_FREE_SERIES] = np.nan
     result = run(prices, rates, optimizer=fixed_optimizer)
     assert result.rebalances[0].risk_free_rate_date == two_days_before
 
@@ -230,7 +234,7 @@ def test_a_missing_rate_uses_the_last_published_one():
 def test_no_rate_before_a_rebalance_raises():
     prices = make_prices()
     rates = make_rates().loc[prices.index[TRAINING_RETURNS].normalize() :]
-    with pytest.raises(ValueError, match="DTB3"):
+    with pytest.raises(ValueError, match=RISK_FREE_SERIES):
         run(prices, rates, optimizer=fixed_optimizer)
 
 
@@ -665,6 +669,8 @@ def test_metadata_records_the_settings_and_windows(written):
     assert metadata["constraints"]["weight_cap"] == pytest.approx(200 / 3)
     assert metadata["annualization"]["method"] == "compounded"
     assert "not an execution-realistic" in metadata["assumptions"]["execution"]
+    assert "yield_3_month" in metadata["assumptions"]["risk_free_rate"]
+    assert "DTB3" not in metadata["assumptions"]["risk_free_rate"]
 
 
 def test_metadata_metrics_are_in_percent(written):
@@ -800,6 +806,8 @@ def test_final_optimization_holds_the_live_values_and_window(written):
     assert final["weights"] == optimization.max_sharpe_weights_pct
     assert final["risk_free_rate"]["risk_free_rate"] == rate["risk_free_rate"]
     assert final["risk_free_rate"]["risk_free_rate_date"] == rate["risk_free_rate_date"][:10]
+    assert final["risk_free_rate"]["source"] == "massive"
+    assert final["risk_free_rate"]["series"] == "yield_3_month"
     # It is an extra optimization after the rebalances, not one of them.
     assert result.rebalances[-1].date == prices.index[-(INTERVAL + 1)]
     assert final["date"] > result.rebalances[-1].date.strftime("%Y-%m-%d")
@@ -848,6 +856,12 @@ def test_matching_files_pass_verification(live_files):
         (
             lambda d: d["final_optimization"]["risk_free_rate"].update(
                 risk_free_rate_date="2020-01-01"
+            ),
+            "risk-free",
+        ),
+        (
+            lambda d: d["final_optimization"]["risk_free_rate"].update(
+                series="yield_1_month"
             ),
             "risk-free",
         ),

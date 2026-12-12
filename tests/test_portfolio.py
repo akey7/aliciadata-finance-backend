@@ -4,12 +4,9 @@ under the shared PortfolioProblem constraints (including a binding weight
 cap), convergence checks, the maximum return portfolio, the efficient
 frontier and its unreached targets, and the risk-free rate.
 
-In-memory only. get_risk_free_rate_history() is tested inside pytest's
-tmp_path with the FRED download replaced by a fake, so the real input/ folder
-and the network are never touched.
+In-memory only. The treasury yield download is tested in
+test_ticker_download_manager.py and test_pipeline.py.
 """
-
-import os
 
 import numpy as np
 import pandas as pd
@@ -19,14 +16,15 @@ from scipy.optimize import OptimizeResult
 
 from aliciadata_finance_backend.optimization import portfolio
 from aliciadata_finance_backend.optimization.portfolio import (
+    RISK_FREE_SERIES,
     OptimizationError,
     efficient_frontier,
-    get_risk_free_rate_history,
     has_rate_before,
     latest_risk_free_rate,
     max_return_weights,
     max_sharpe_weights,
     min_variance_weights,
+    risk_free_history_start,
     risk_free_rate_before,
 )
 from aliciadata_finance_backend.optimization.problem import PortfolioProblem
@@ -241,23 +239,33 @@ def test_efficient_frontier_points_hit_their_targets_within_the_cap():
 # Risk-free rate
 
 
-def fred_frame(dates: list[str], rates: list[float]) -> pd.DataFrame:
-    """Shaped like pandas_datareader's FRED result: DATE index, DTB3 column."""
-    index = pd.DatetimeIndex(pd.to_datetime(dates), name="DATE")
-    return pd.DataFrame({"DTB3": rates}, index=index)
+def yields_frame(dates: list[str], rates: list[float]) -> pd.DataFrame:
+    """Shaped like TickerDownloadManager.get_treasury_yields(): a date index
+    and the risk-free yield column, here alone."""
+    index = pd.DatetimeIndex(pd.to_datetime(dates), name="date")
+    return pd.DataFrame({RISK_FREE_SERIES: rates}, index=index)
 
 
 def test_latest_risk_free_rate_uses_most_recent_value_and_daily_units():
-    df = fred_frame(["2026-10-07", "2026-10-08"], [4.10, 4.05])
+    df = yields_frame(["2026-10-07", "2026-10-08"], [4.10, 4.05])
     data = latest_risk_free_rate(df)
     assert data["risk_free_rate"] == pytest.approx(4.05)
     assert data["daily_risk_free_rate"] == pytest.approx(4.05 / 252)
     assert data["risk_free_rate_date"] == "2026-10-08 00:00:00"
+    assert data["source"] == "massive"
+    assert data["series"] == "yield_3_month"
+
+
+def test_latest_risk_free_rate_uses_only_the_3_month_yield():
+    df = yields_frame(["2026-10-08"], [4.05])
+    df["yield_1_month"] = [9.0]
+    df["yield_10_year"] = [9.0]
+    assert latest_risk_free_rate(df)["risk_free_rate"] == pytest.approx(4.05)
 
 
 def test_latest_risk_free_rate_skips_holiday_nan():
-    # 2026-10-12 (Columbus Day) has no DTB3 value; use the previous one.
-    df = fred_frame(["2026-10-08", "2026-10-09", "2026-10-12"], [4.05, 4.07, np.nan])
+    # 2026-10-12 (Columbus Day) has no yield; use the previous one.
+    df = yields_frame(["2026-10-08", "2026-10-09", "2026-10-12"], [4.05, 4.07, np.nan])
     data = latest_risk_free_rate(df)
     assert data["risk_free_rate"] == pytest.approx(4.07)
     assert data["risk_free_rate_date"] == "2026-10-09 00:00:00"
@@ -265,18 +273,18 @@ def test_latest_risk_free_rate_skips_holiday_nan():
 
 
 def test_latest_risk_free_rate_ignores_row_order():
-    df = fred_frame(["2026-10-09", "2026-10-07", "2026-10-08"], [4.07, 4.10, 4.05])
+    df = yields_frame(["2026-10-09", "2026-10-07", "2026-10-08"], [4.07, 4.10, 4.05])
     assert latest_risk_free_rate(df)["risk_free_rate"] == pytest.approx(4.07)
 
 
 def test_latest_risk_free_rate_with_no_valid_value_raises():
-    df = fred_frame(["2026-10-12"], [np.nan])
+    df = yields_frame(["2026-10-12"], [np.nan])
     with pytest.raises(ValueError):
         latest_risk_free_rate(df)
 
 
 def test_risk_free_rate_before_excludes_the_cutoff_and_later():
-    df = fred_frame(["2026-10-07", "2026-10-08", "2026-10-09"], [4.10, 4.05, 4.00])
+    df = yields_frame(["2026-10-07", "2026-10-08", "2026-10-09"], [4.10, 4.05, 4.00])
     data = risk_free_rate_before(df, pd.Timestamp("2026-10-08 17:00:00"))
     assert data["risk_free_rate"] == pytest.approx(4.10)
     assert data["daily_risk_free_rate"] == pytest.approx(4.10 / 252)
@@ -284,124 +292,31 @@ def test_risk_free_rate_before_excludes_the_cutoff_and_later():
 
 
 def test_risk_free_rate_before_skips_holiday_nan():
-    df = fred_frame(["2026-10-09", "2026-10-12"], [4.07, np.nan])
+    df = yields_frame(["2026-10-09", "2026-10-12"], [4.07, np.nan])
     data = risk_free_rate_before(df, pd.Timestamp("2026-10-13"))
     assert data["risk_free_rate"] == pytest.approx(4.07)
 
 
 def test_risk_free_rate_before_with_nothing_earlier_raises():
-    df = fred_frame(["2026-10-09"], [4.07])
-    with pytest.raises(ValueError):
+    df = yields_frame(["2026-10-09"], [4.07])
+    with pytest.raises(ValueError, match="yield_3_month"):
         risk_free_rate_before(df, pd.Timestamp("2026-10-09"))
 
 
-class FakeDateManager:
-    def get_today_date(self) -> str:
-        return "2026-10-14"
-
-
-HISTORY_CACHE = os.path.join("input", "Risk Free Rate History 2026-10-14.csv")
-# The earliest optimization date in these tests. The default fake FRED data
-# has a rate on 2026-10-09, before it.
-FIRST_DATE = pd.Timestamp("2026-10-12")
-
-
-@pytest.fixture
-def in_tmp_input(tmp_path, monkeypatch):
-    """Run in tmp_path with an empty input/ folder."""
-    monkeypatch.chdir(tmp_path)
-    os.makedirs("input")
-
-
-@pytest.fixture
-def fake_fred(monkeypatch):
-    """Replace the FRED download; set calls['df'] to the frame to return."""
-    calls = {"count": 0, "df": fred_frame(["2026-10-09", "2026-10-12"], [4.07, np.nan])}
-
-    def fake_data_reader(name, source, start, end):
-        assert (name, source) == ("DTB3", "fred")
-        calls["count"] += 1
-        calls["start"] = start
-        return calls["df"]
-
-    monkeypatch.setattr(portfolio.web, "DataReader", fake_data_reader)
-    return calls
-
-
-def test_get_risk_free_rate_history_downloads_and_writes_cache(in_tmp_input, fake_fred):
-    data = get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    assert fake_fred["count"] == 1
-    assert data["DTB3"].iloc[0] == pytest.approx(4.07)
-    assert os.path.exists(HISTORY_CACHE)
-
-
-def test_get_risk_free_rate_history_cache_reads_back_without_download(
-    in_tmp_input, fake_fred
-):
-    downloaded = get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    cached = get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    assert fake_fred["count"] == 1
-    assert list(cached.index) == list(downloaded.index)
-    assert isinstance(cached.index, pd.DatetimeIndex)
-    assert cached["DTB3"].iloc[0] == pytest.approx(4.07)
-    assert np.isnan(cached["DTB3"].iloc[1])  # A holiday stays empty.
-
-
-def test_get_risk_free_rate_history_replaces_a_cache_without_rates(in_tmp_input, fake_fred):
-    fred_frame(["2026-10-12"], [np.nan]).to_csv(HISTORY_CACHE)
-    data = get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    assert fake_fred["count"] == 1
-    assert data["DTB3"].iloc[0] == pytest.approx(4.07)
-
-
-def test_get_risk_free_rate_history_creates_missing_input_folder(
-    tmp_path, monkeypatch, fake_fred
-):
-    monkeypatch.chdir(tmp_path)
-    get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    assert os.path.exists(HISTORY_CACHE)
-
-
-def test_get_risk_free_rate_history_with_no_valid_rate_raises_and_writes_nothing(
-    in_tmp_input, fake_fred
-):
-    fake_fred["df"] = fred_frame(["2026-10-12"], [np.nan])
-    with pytest.raises(ValueError):
-        get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    assert not os.path.exists(HISTORY_CACHE)
-
-
-def test_get_risk_free_rate_history_downloads_from_before_the_first_date(
-    in_tmp_input, fake_fred
-):
-    get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    margin = pd.Timedelta(days=portfolio.RISK_FREE_HISTORY_MARGIN_DAYS)
-    assert fake_fred["start"] == FIRST_DATE - margin
-
-
-def test_get_risk_free_rate_history_replaces_a_cache_that_starts_too_late(
-    in_tmp_input, fake_fred
-):
-    # A cache from an earlier run that needed less history: its rates all
-    # date from on or after the first date, so none can be used for it.
-    fred_frame(["2026-10-12", "2026-10-13"], [4.05, 4.06]).to_csv(HISTORY_CACHE)
-    data = get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    assert fake_fred["count"] == 1
-    assert risk_free_rate_before(data, FIRST_DATE)["risk_free_rate"] == pytest.approx(
-        4.07
-    )
-
-
-def test_get_risk_free_rate_history_without_a_rate_before_the_first_date_raises(
-    in_tmp_input, fake_fred
-):
-    fake_fred["df"] = fred_frame(["2026-10-12", "2026-10-13"], [4.05, 4.06])
-    with pytest.raises(ValueError, match="before 2026-10-12"):
-        get_risk_free_rate_history(FakeDateManager(), FIRST_DATE)
-    assert not os.path.exists(HISTORY_CACHE)
-
-
 def test_has_rate_before_excludes_the_date_itself_and_missing_values():
-    df = fred_frame(["2026-10-09", "2026-10-12"], [np.nan, 4.07])
+    df = yields_frame(["2026-10-09", "2026-10-12"], [np.nan, 4.07])
     assert not has_rate_before(df, pd.Timestamp("2026-10-12"))
     assert has_rate_before(df, pd.Timestamp("2026-10-13 16:00"))
+
+
+def test_has_rate_before_is_false_without_the_column_or_rows():
+    # An old FRED-shaped cache has a rate, but not in the risk-free column.
+    old = pd.DataFrame({"DTB3": [4.0]}, index=pd.to_datetime(["2026-10-09"]))
+    assert not has_rate_before(old, pd.Timestamp("2026-10-13"))
+    empty = yields_frame([], [])
+    assert not has_rate_before(empty, pd.Timestamp("2026-10-13"))
+
+
+def test_risk_free_history_start_is_the_margin_before_the_first_date():
+    assert portfolio.RISK_FREE_HISTORY_MARGIN_DAYS == 14
+    assert risk_free_history_start(pd.Timestamp("2026-10-12 17:00")) == "2026-09-28"
