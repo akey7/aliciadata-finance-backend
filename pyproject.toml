@@ -13,7 +13,7 @@ dependencies = [
     "botocore~=1.44.3",  # Imported directly (errors, client config).
     "exchange-calendars~=4.13.3",
     "h5py~=3.16.0",
-    "massive>=2.12,<2.13",  # list_treasury_yields() checked in 2.12.0.
+    "massive>=2.12,<2.15",  # list_treasury_yields() checked in 2.12.0.
     "numpy~=2.5.4",
     "pandas~=3.1.1",
     "python-dotenv~=1.2.4",
@@ -25,7 +25,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "black~=26.10.1",
+    "black>=26.10.1,<26.13.0",
     "flake8~=7.5.0",
     "pytest~=9.2.0",
 ]
