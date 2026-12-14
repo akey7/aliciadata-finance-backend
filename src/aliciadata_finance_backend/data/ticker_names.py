@@ -21,6 +21,11 @@ TickerDownloadManager.get_ticker_details()), written as
 When the details have no name, <name> is the symbol itself, for example
 "I:SPX (indices)", so a missing name does not stop the run either.
 
+A Treasury yield used as an exogenous variable (such as yield_3_month) has
+no ticker details: its name is built from the series by
+treasury_yield_name(), for example
+"3-Month U.S. Treasury Yield (constant maturity)".
+
 The file is a flat map, symbol to name, with keys sorted: one key per
 ticker (uppercase, as everywhere outside all_forecasts_metadata.yml) and one
 per exogenous variable (its symbol as configured, e.g. I:SPX). Unlike the
@@ -31,6 +36,7 @@ Everything here is pure except write_ticker_names() and
 verify_ticker_names_file(), which write and read one file.
 """
 
+import re
 import yaml
 
 # Massive.com ticker type codes (the "type" field of ticker details, listed
@@ -146,10 +152,38 @@ def missing_names(
     return [symbol for symbol, (name, _, _) in details.items() if not _non_empty(name)]
 
 
+# Treasury yield series names are yield_<number>_<unit>, e.g. yield_3_month.
+_TREASURY_YIELD_PATTERN = re.compile(r"yield_(\d+)_(month|year)")
+# The <kind> of a Treasury yield's name: Massive.com's yields are
+# constant-maturity yields on a bond-equivalent basis.
+TREASURY_YIELD_KIND = "constant maturity"
+
+
+def treasury_yield_name(series: str) -> str:
+    """
+    Return the display name of a Treasury yield series, such as
+    "3-Month U.S. Treasury Yield (constant maturity)" for yield_3_month or
+    "10-Year U.S. Treasury Yield (constant maturity)" for yield_10_year.
+    Pure function.
+
+    Raises
+    ------
+    ValueError
+        If series is not of the form yield_<number>_month or
+        yield_<number>_year.
+    """
+    match = _TREASURY_YIELD_PATTERN.fullmatch(series)
+    if match is None:
+        raise ValueError(f"Not a Treasury yield series: {series!r}")
+    number, unit = match.groups()
+    return f"{number}-{unit.title()} U.S. Treasury Yield ({TREASURY_YIELD_KIND})"
+
+
 def build_ticker_names(
     details: dict[str, tuple[str | None, str | None, str | None]],
     tickers: list[str],
     exogenous_symbols: tuple[str, ...] = (),
+    treasury_yield_symbols: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """
     Return the display name of every ticker and exogenous variable, checking
@@ -164,29 +198,38 @@ def build_ticker_names(
         The run's tickers.
 
     exogenous_symbols : tuple[str, ...], optional
-        The exogenous variables' symbols (ModelingConfig.exogenous_symbols).
+        The symbols of the exogenous variables that have ticker details
+        (those downloaded from Massive.com's daily aggregates, such as I:SPX).
+
+    treasury_yield_symbols : tuple[str, ...], optional
+        The exogenous variables that are Treasury yield series (such as
+        yield_3_month), named by treasury_yield_name() instead of from
+        details.
 
     Returns
     -------
     dict[str, str]
-        Symbol to format_ticker_name(), one key per ticker and per exogenous
-        variable. A symbol whose details have no name is named by the symbol
-        itself (see missing_names()).
+        Symbol to format_ticker_name() (or treasury_yield_name()), one key
+        per ticker and per exogenous variable. A symbol whose details have no
+        name is named by the symbol itself (see missing_names()).
 
     Raises
     ------
     ValueError
-        If a symbol is both a ticker and an exogenous variable; or if a
-        symbol has no details, or details has a symbol that is neither. A
-        missing name, or an unknown or missing type code, does not raise: the
-        symbol stands in for the name, and "unknown" for the kind (see
-        missing_names() and unknown_kinds()).
+        If a symbol is listed more than once among tickers, exogenous_symbols,
+        and treasury_yield_symbols together; or if a symbol in tickers or
+        exogenous_symbols has no details, or details has a symbol that is in
+        neither; or if a Treasury yield series is not one treasury_yield_name()
+        can name. A missing name, or an unknown or missing type code, does not
+        raise: the symbol stands in for the name, and "unknown" for the kind
+        (see missing_names() and unknown_kinds()).
     """
-    both = sorted(set(tickers) & set(exogenous_symbols))
+    listed = list(tickers) + list(exogenous_symbols) + list(treasury_yield_symbols)
+    both = sorted({s for s in listed if listed.count(s) > 1})
     if both:
         raise ValueError(
-            f"Symbols {both} are both tickers and exogenous variables; each "
-            "needs one name."
+            f"Symbols {both} are listed more than once among the tickers and "
+            "exogenous variables; each needs one name."
         )
     symbols = list(tickers) + list(exogenous_symbols)
     missing = [s for s in symbols if s not in details]
@@ -202,6 +245,8 @@ def build_ticker_names(
         if not _non_empty(name):
             name = symbol
         names[symbol] = format_ticker_name(name, type_code, market)
+    for symbol in treasury_yield_symbols:
+        names[symbol] = treasury_yield_name(symbol)
     return names
 
 

@@ -65,6 +65,23 @@ def test_log_return_transform_is_one_difference_of_log_levels():
     np.testing.assert_allclose(out.iloc[1:], [np.log(1.1), np.log(99 / 110)])
 
 
+def test_log_level_transform_is_the_log_of_each_level():
+    levels = pd.Series([20.0, 25.0, 0.0, -1.0], index=session_index(4))
+    out = transform_exogenous(levels, "log_level")
+    np.testing.assert_allclose(out.iloc[:2], [np.log(20.0), np.log(25.0)])
+    # A level that is not positive has no log: missing, not -inf.
+    assert out.iloc[2:].isna().all()
+
+
+def test_difference_transform_is_the_change_in_level():
+    levels = pd.Series([4.38, 4.40, np.nan, 4.35], index=session_index(4))
+    out = transform_exogenous(levels, "difference")
+    assert np.isnan(out.iloc[0])
+    assert out.iloc[1] == pytest.approx(0.02)
+    # A missing level leaves both changes that need it missing.
+    assert out.iloc[2:].isna().all()
+
+
 def test_every_configurable_transform_is_implemented():
     assert set(EXOGENOUS_TRANSFORMS) <= set(EXOGENOUS_TRANSFORM_FUNCTIONS)
 
@@ -137,6 +154,67 @@ def test_a_missing_level_inside_the_window_leaves_two_regressors_missing():
     # The index's returns on the gap and the session after it are missing,
     # and each is the regressor of the session after that.
     assert list(window.regressors.index[missing]) == list(prices.index[11:13])
+
+
+def test_a_lag_of_two_uses_the_change_two_sessions_back():
+    # A Treasury yield, differenced and lagged two sessions: the forecast for
+    # the session after the window uses the change on the window's
+    # second-to-last session, so the window's last value is never needed.
+    prices, _ = synthetic_window(n=30)
+    rng = np.random.default_rng(1)
+    yields = pd.DataFrame(
+        {"yield_3_month": 4.0 + np.cumsum(rng.normal(0, 0.02, 30))},
+        index=prices.index,
+    )
+    variable = ExogenousVariable(
+        symbol="yield_3_month",
+        source="massive_treasury_yields",
+        transform="difference",
+        lag=2,
+        model_key="arimax_yield3m",
+    )
+    window = build_arimax_window(prices, yields, (variable,))
+    changes = yields["yield_3_month"].diff()
+    # Two log returns fewer than ARIMA: the first rows have no change two
+    # sessions back inside the window.
+    assert window.regressors.index.equals(prices.index[3:])
+    for date in window.regressors.index:
+        two_back = prices.index[prices.index.get_loc(date) - 2]
+        assert window.regressors.loc[date, "yield_3_month"] == pytest.approx(
+            changes.loc[two_back]
+        )
+    assert window.forecast_regressors["yield_3_month"] == pytest.approx(
+        changes.iloc[-2]
+    )
+    # The last session's yield (often not yet published) is not needed.
+    unpublished = yields.copy()
+    unpublished.iloc[-1] = np.nan
+    late = build_arimax_window(prices, unpublished, (variable,))
+    assert late is not None
+    assert late.forecast_regressors["yield_3_month"] == pytest.approx(
+        changes.iloc[-2]
+    )
+
+
+def test_a_log_level_regressor_is_the_previous_sessions_log_level():
+    prices, _ = synthetic_window(n=30)
+    vix = pd.DataFrame({"I:VIX": np.linspace(15.0, 25.0, 30)}, index=prices.index)
+    variable = ExogenousVariable(
+        symbol="I:VIX",
+        source="massive",
+        transform="log_level",
+        lag=1,
+        model_key="arimax_vix",
+    )
+    window = build_arimax_window(prices, vix, (variable,))
+    # Fit on the same rows as a log return with lag 1.
+    assert window.regressors.index.equals(prices.index[2:])
+    np.testing.assert_allclose(
+        window.regressors["I:VIX"], np.log(vix["I:VIX"].iloc[1:-1])
+    )
+    assert window.forecast_regressors["I:VIX"] == pytest.approx(
+        np.log(vix["I:VIX"].iloc[-1])
+    )
 
 
 def test_window_needs_a_variable():

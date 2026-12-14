@@ -32,7 +32,9 @@ from aliciadata_finance_backend.storage.layout import ensure_parent_dir
 ARIMA_MAX_P = 2
 ARIMA_MAX_Q = 2
 # Column suffixes of the forecasts table: f"{ticker}_{suffix}" is a forecast
-# column, followed by its _p, _d, and _q order columns.
+# column, followed by its _p, _d, and _q order columns. Each ARIMAX model's
+# suffix is its exogenous variable's model_key; ARIMAX_SUFFIX is the key of
+# the S&P 500 model, unchanged since ARIMAX was added.
 ARIMA_SUFFIX = "arima"
 ARIMAX_SUFFIX = "arimax"
 # Environment variables that set how many threads the numeric libraries under
@@ -179,8 +181,8 @@ class ArimaWalkForward:
     """
     Walk-forward, one-step-ahead ARIMA forecasts of adjusted close prices
     over sliding windows of trading days, and, when exogenous variables are
-    configured, ARIMAX forecasts on the same windows. Does no downloading or
-    uploading.
+    configured, one ARIMAX model per variable on the same windows, each with
+    that variable as its only regressor. Does no downloading or uploading.
     """
 
     def __init__(
@@ -205,10 +207,10 @@ class ArimaWalkForward:
             process.
 
         exogenous_variables : tuple[ExogenousVariable, ...], optional
-            The ARIMAX regressors (ModelingConfig.exogenous_variables). If
-            empty (the default), only ARIMA is trained and the forecasts have
-            no ARIMAX columns; otherwise train_arima_models() needs their
-            values.
+            The ARIMAX regressors (ModelingConfig.exogenous_variables), one
+            ARIMAX model each, named by its model_key. If empty (the
+            default), only ARIMA is trained and the forecasts have no ARIMAX
+            columns; otherwise train_arima_models() needs their values.
         """
         self.dm = DateManager()
         self.training_window_returns = training_window_returns
@@ -265,11 +267,12 @@ class ArimaWalkForward:
         max_q: int = ARIMA_MAX_Q,
     ) -> pd.DataFrame:
         """
-        Trains ARIMA models, and ARIMAX models when exogenous variables are
-        configured, along each training window implementing a walk-forward
-        backtesting scheme of model evaluation. In each window, every
-        candidate (p, q) is fit once on the whole window and the lowest BIC
-        wins (see ArimaModels.fit() and ArimaxModels.fit_arimax()).
+        Trains ARIMA models, and one ARIMAX model per exogenous variable when
+        exogenous variables are configured, along each training window
+        implementing a walk-forward backtesting scheme of model evaluation.
+        In each window, every candidate (p, q) of each model is fit once on
+        the whole window and the lowest BIC wins (see ArimaModels.fit() and
+        ArimaxModels.fit_arimax()).
 
         All (ticker, window, model) fits are independent, so they run
         together in one pool of self.n_workers processes (see fit_windows()).
@@ -282,20 +285,21 @@ class ArimaWalkForward:
         Each window holds self.training_window_returns returns (one more
         close), and is resampled to the NYSE trading calendar, so one model
         time step is one trading session: holidays are skipped rather than
-        treated as missing observations. The ARIMAX model of a window sees
-        the same closes, and the exogenous variables' values on the same
-        sessions, lagged (see build_arimax_window()); it is fit on one log
-        return fewer with a lag of 1.
+        treated as missing observations. Each ARIMAX model of a window sees
+        the same closes, and its exogenous variable's values on the same
+        sessions, lagged (see build_arimax_window()); it is fit on as many
+        log returns fewer as its lag.
 
         Missing data (see training_window_start_end()): windows end only on
         dates present in df, so pred_date values are unique. If one ticker's
         close is missing on a window's last date, that ticker's T_arima,
-        T_arimax, and order columns are left empty on that row (no
+        ARIMAX, and order columns are left empty on that row (no
         two-step-ahead forecast is substituted), while T_naive still uses the
         most recent observed close. If an exogenous variable's regressor for
-        the forecast day is missing, that row's T_arimax and its orders are
-        empty for every ticker; a regressor missing inside the window only
-        drops that observation from the ARIMAX fit.
+        the forecast day is missing, that row's forecast and orders of its
+        ARIMAX model are empty for every ticker, while the other models'
+        are not; a regressor missing inside the window only drops that
+        observation from that model's fit.
 
         Parameters
         ----------
@@ -318,16 +322,17 @@ class ArimaWalkForward:
         -------
         pd.DataFrame
             The forecasts after each model training, indexed by pred_date.
-            For every ticker T there are six columns, in this order, or ten
-            with ARIMAX:
+            For every ticker T there are six columns, in this order, plus
+            four per ARIMAX model:
             T_arima (forecast price); T_arima_p, T_arima_d, and T_arima_q
             (nullable integer order of the model that made the row's
             forecast, stated on log prices: ARIMA(p, 0, q) on log returns is
             ARIMA(p, 1, q) on log prices, so T_arima_d is always
             PRICE_DIFFERENCING_ORDER = 1; all three are empty where T_arima
             is);
-            with ARIMAX, T_arimax and T_arimax_p, T_arimax_d, T_arimax_q, in
-            the same form;
+            for each exogenous variable, in configured order, with K its
+            model_key (e.g. arimax, arimax_vix), T_K and T_K_p, T_K_d, T_K_q,
+            in the same form;
             T_naive (naive baseline forecast: the most recent observed close
             before pred_date, i.e. the previous trading day's close when no
             data is missing); and T (the actual price, missing on the final
@@ -338,8 +343,8 @@ class ArimaWalkForward:
         ValueError
             If exogenous variables are configured but exogenous_df is None.
         """
-        with_arimax = bool(self.exogenous_variables)
-        if with_arimax and exogenous_df is None:
+        variables = self.exogenous_variables
+        if variables and exogenous_df is None:
             raise ValueError("ARIMAX needs the exogenous variables' values.")
         timestamp_ranges = self.training_window_start_end(
             df.index, self.training_window_returns
@@ -354,56 +359,60 @@ class ArimaWalkForward:
                 df[ticker].loc[start_timestamp:end_timestamp].asfreq(self.dm.cbd)
                 for start_timestamp, end_timestamp in timestamp_ranges
             ]
-        # The ARIMAX input of every window whose last close is present; None
-        # where there is no ARIMAX forecast.
-        arimax_by_ticker: dict[str, list[ArimaxWindow | None]] = {}
-        if with_arimax:
-            for ticker, windows in windows_by_ticker.items():
-                arimax_by_ticker[ticker] = [
+        # The input of every ARIMAX model (one per exogenous variable, with
+        # that variable as its only regressor) for every window whose last
+        # close is present; None where that model has no forecast.
+        arimax_by_model: dict[str, dict[str, list[ArimaxWindow | None]]] = {}
+        for variable in variables:
+            arimax_by_model[variable.model_key] = {
+                ticker: [
                     None
                     if pd.isna(ticker_ts.iloc[-1])
-                    else build_arimax_window(
-                        ticker_ts, exogenous_df, self.exogenous_variables
-                    )
+                    else build_arimax_window(ticker_ts, exogenous_df, (variable,))
                     for ticker_ts in windows
                 ]
-        # Fit every window whose last close is present, ARIMA and ARIMAX, all
-        # at once. The results come back in the same order, so they are
-        # consumed below in the order the windows are visited.
-        arima_tasks = [
-            ticker_ts
-            for windows in windows_by_ticker.values()
-            for ticker_ts in windows
-            if not pd.isna(ticker_ts.iloc[-1])
-        ]
-        arimax_tasks = [
-            window
-            for windows in arimax_by_ticker.values()
-            for window in windows
-            if window is not None
-        ]
+                for ticker, windows in windows_by_ticker.items()
+            }
+        # Fit every window whose last close is present, ARIMA and each
+        # ARIMAX model, all at once. The results come back in the same order,
+        # so they are consumed below in the order the windows are visited.
+        tasks_by_model: dict[str, list[pd.Series | ArimaxWindow]] = {
+            ARIMA_SUFFIX: [
+                ticker_ts
+                for windows in windows_by_ticker.values()
+                for ticker_ts in windows
+                if not pd.isna(ticker_ts.iloc[-1])
+            ]
+        }
+        for key, by_ticker in arimax_by_model.items():
+            tasks_by_model[key] = [
+                window
+                for windows in by_ticker.values()
+                for window in windows
+                if window is not None
+            ]
         n_workers = (
             self.n_workers if self.n_workers is not None else default_worker_count()
         )
         fit_results = fit_windows(
-            arima_tasks + arimax_tasks,
+            [task for tasks in tasks_by_model.values() for task in tasks],
             max_p=max_p,
             max_q=max_q,
             n_workers=n_workers,
         )
-        arima_results = fit_results[: len(arima_tasks)]
-        arimax_results = fit_results[len(arima_tasks) :]
-        for name, results in (("ARIMA", arima_results), ("ARIMAX", arimax_results)):
-            if name == "ARIMAX" and not with_arimax:
-                continue
+        fits_by_model = {}
+        start = 0
+        for key, tasks in tasks_by_model.items():
+            results = fit_results[start : start + len(tasks)]
+            start += len(tasks)
             n_tie_broken = sum(tie_broken for *_, tie_broken in results)
             print(
-                f"{name} order decided by a tie-break in {n_tie_broken} of "
-                f"{len(results)} windows."
+                f"{key.upper()} order decided by a tie-break in {n_tie_broken} "
+                f"of {len(results)} windows."
             )
-        arima_fits = iter(arima_results)
-        arimax_fits = iter(arimax_results)
-        suffixes = [ARIMA_SUFFIX] + ([ARIMAX_SUFFIX] if with_arimax else [])
+            fits_by_model[key] = iter(results)
+        arima_fits = fits_by_model[ARIMA_SUFFIX]
+        suffixes = [ARIMA_SUFFIX] + list(arimax_by_model)
         all_forecast_dfs = []
         for ticker, windows in windows_by_ticker.items():
             forecast_rows = []
@@ -418,17 +427,17 @@ class ArimaWalkForward:
                 else:
                     arima_fit = next(arima_fits)
                     pred_date = arima_fit[0]
-                arimax_fit = None
-                if with_arimax and arimax_by_ticker[ticker][i] is not None:
-                    arimax_fit = next(arimax_fits)
                 # Naive (random walk) baseline: the most recent observed close
                 # in the same window the models saw, so every forecast uses
                 # exactly the same prices.
                 naive = float(ticker_ts.dropna().iloc[-1])
                 pred_dict = {"pred_date": pred_date}
                 pred_dict.update(_forecast_cells(ticker, ARIMA_SUFFIX, arima_fit))
-                if with_arimax:
-                    pred_dict.update(_forecast_cells(ticker, ARIMAX_SUFFIX, arimax_fit))
+                for key, by_ticker in arimax_by_model.items():
+                    arimax_fit = None
+                    if by_ticker[ticker][i] is not None:
+                        arimax_fit = next(fits_by_model[key])
+                    pred_dict.update(_forecast_cells(ticker, key, arimax_fit))
                 pred_dict[f"{ticker}_naive"] = naive
                 forecast_rows.append(pred_dict)
             forecast_df = (
@@ -504,8 +513,8 @@ def cached_forecasts_match(
       the next date present);
     - a last pred_date, the live forecast, after the last close in window_df;
     - a forecast column for every ticker in window_df and every model in
-      model_suffixes (T_arima, and T_arimax when ARIMAX is trained), which
-      catches a table written before ARIMAX was added.
+      model_suffixes (T_arima, and T_<model_key> for each ARIMAX model),
+      which catches a table written before a model was added.
 
     Dates are compared without their time of day. A change in the training
     window length alone cannot be detected this way, because the scored days
@@ -572,8 +581,9 @@ def forecast_cache_settings(
       (TimeSeriesConfig.training_window_returns);
     - arima: the candidate orders (p_values, q_values);
     - arimax: the candidate orders and the exogenous variables (symbol,
-      source, transform, lag, in configured order), or None when there are
-      no exogenous variables and so no ARIMAX.
+      source, transform, lag, and model_key, in configured order; one ARIMAX
+      model each), or None when there are no exogenous variables and so no
+      ARIMAX.
 
     A change to the code of the models that leaves these settings unchanged
     is not recorded here and still needs --retrain-arima.
@@ -605,6 +615,7 @@ def forecast_cache_settings(
                     "source": v.source,
                     "transform": v.transform,
                     "lag": int(v.lag),
+                    "model_key": v.model_key,
                 }
                 for v in exogenous_variables
             ],
@@ -713,9 +724,9 @@ def load_or_train_forecasts(
 
     model_suffixes : tuple[str, ...], optional
         The models the cached CSV must have forecasts of (see
-        cached_forecasts_match()). Defaults to ARIMA only; pass
-        (ARIMA_SUFFIX, ARIMAX_SUFFIX) when the trainer trains ARIMAX, so a
-        CSV written without ARIMAX is retrained.
+        cached_forecasts_match()). Defaults to ARIMA only; pass ARIMA_SUFFIX
+        and every ARIMAX model's model_key when the trainer trains ARIMAX, so
+        a CSV written without one of them is retrained.
 
     settings : dict, optional
         The current settings (forecast_cache_settings()). Give it together

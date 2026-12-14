@@ -3,6 +3,7 @@ import time
 import pandas as pd
 from dotenv import load_dotenv
 from massive import RESTClient
+from aliciadata_finance_backend.config import TREASURY_YIELD_SERIES
 from aliciadata_finance_backend.data.date_manager import DateManager
 from aliciadata_finance_backend.storage.layout import ensure_parent_dir
 
@@ -302,19 +303,9 @@ class TickerDownloadManager:
 
     # Maturities of Massive.com's treasury yields (/fed/v1/treasury-yields),
     # the columns of the treasury yields cache (see get_treasury_yields()).
-    TREASURY_YIELD_COLUMNS = [
-        "yield_1_month",
-        "yield_3_month",
-        "yield_6_month",
-        "yield_1_year",
-        "yield_2_year",
-        "yield_3_year",
-        "yield_5_year",
-        "yield_7_year",
-        "yield_10_year",
-        "yield_20_year",
-        "yield_30_year",
-    ]
+    # Defined in config.py, where the exogenous variables' symbols are
+    # checked against them.
+    TREASURY_YIELD_COLUMNS = list(TREASURY_YIELD_SERIES)
 
     def download_treasury_yields(self, date_from: str, date_to: str) -> pd.DataFrame:
         """

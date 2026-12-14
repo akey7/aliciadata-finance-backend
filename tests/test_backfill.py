@@ -33,11 +33,15 @@ from aliciadata_finance_backend.backfill import (
     prepare_backfill,
     run_backfill,
 )
-from aliciadata_finance_backend.config import PortfolioBacktestConfig, TimeSeriesConfig
+from aliciadata_finance_backend.config import (
+    ExogenousVariable,
+    PortfolioBacktestConfig,
+    TimeSeriesConfig,
+)
 from aliciadata_finance_backend.data.prices import pivot_close_wide
 from aliciadata_finance_backend.memory_usage import BYTES_PER_MIB, PeakMemory
 from aliciadata_finance_backend.pipeline import (
-    first_rebalance_date,
+    treasury_yields_first_date,
     price_download_sessions,
     required_sessions,
 )
@@ -61,7 +65,10 @@ PAST_DAYS = 4
 REQUIRED = required_sessions(TS_CONFIG, BT_CONFIG)  # 50
 NEEDED = backfill_sessions(TS_CONFIG, BT_CONFIG, PAST_DAYS)  # 53
 DOWNLOAD = backfill_download_sessions(TS_CONFIG, BT_CONFIG, PAST_DAYS)  # 58
-EXOGENOUS_SYMBOLS = ("I:SPX",)
+EXOGENOUS_VARIABLES = (
+    ExogenousVariable(symbol="I:SPX", source="massive", transform="log_return", lag=1),
+)
+EXOGENOUS_SYMBOLS = tuple(v.symbol for v in EXOGENOUS_VARIABLES)
 
 
 def fake_sessions(last_session: pd.Timestamp, n_sessions: int) -> pd.DatetimeIndex:
@@ -149,7 +156,7 @@ def prepare(tdm, risk_free=None, refresh_data=False):
         refresh_data=refresh_data,
         sessions_getter=fake_sessions,
         risk_free_history_getter=risk_free or RecordingRiskFree(),
-        exogenous_symbols=EXOGENOUS_SYMBOLS,
+        exogenous_variables=EXOGENOUS_VARIABLES,
     )
 
 
@@ -239,7 +246,9 @@ def test_prepare_downloads_once_and_warms_the_risk_free_cache_for_the_oldest():
     assert tdm.calls == [{"days_in_past": DOWNLOAD, "use_cache": True}]
     assert dates == list(wide.index[-PAST_DAYS:].normalize())
     oldest = wide[wide.index.normalize() <= dates[0]]
-    assert risk_free.calls == [first_rebalance_date(oldest, BT_CONFIG)]
+    assert risk_free.calls == [
+        treasury_yields_first_date(oldest, TS_CONFIG, BT_CONFIG)
+    ]
     assert risk_free.refresh == [False]
 
 
@@ -291,13 +300,49 @@ def test_prepare_downloads_the_exogenous_values_once_over_the_same_range():
 
 
 def test_prepare_fails_early_when_an_exogenous_variable_is_missing():
+    # Before any date runs. The Treasury yields are loaded first, because a
+    # yield can itself be an exogenous variable.
     tdm = FakeTickerDownloadManager(
         make_long_prices(n_sessions=DOWNLOAD), exogenous_symbols=("I:VIX",)
     )
     risk_free = RecordingRiskFree()
     with pytest.raises(ValueError, match="I:SPX has no value on any"):
         prepare(tdm, risk_free)
-    assert risk_free.calls == []
+    assert len(risk_free.calls) == 1
+    assert tdm.ticker_details_calls == []
+
+
+def test_prepare_takes_a_treasury_yield_variable_from_the_risk_free_history():
+    yield_3m = ExogenousVariable(
+        symbol="yield_3_month",
+        source="massive_treasury_yields",
+        transform="difference",
+        lag=2,
+        model_key="arimax_yield3m",
+    )
+    long_df = make_long_prices(n_sessions=DOWNLOAD)
+    tdm = FakeTickerDownloadManager(long_df)
+    sessions = pivot_close_wide(long_df).index.normalize()
+
+    def daily_yields(tdm, first_date, *, refresh_data=False):
+        return pd.DataFrame({"yield_3_month": 4.0}, index=sessions)
+
+    prepare_backfill(
+        PAST_DAYS,
+        TS_CONFIG,
+        BT_CONFIG,
+        tdm=tdm,
+        dm=FakeDateManager(),
+        refresh_data=False,
+        sessions_getter=fake_sessions,
+        risk_free_history_getter=daily_yields,
+        exogenous_variables=EXOGENOUS_VARIABLES + (yield_3m,),
+    )
+    # Only the index is downloaded, and the yield needs no ticker details.
+    assert [call["symbols"] for call in tdm.exogenous_calls] == [
+        list(EXOGENOUS_SYMBOLS)
+    ]
+    assert "yield_3_month" not in tdm.ticker_details_symbols
 
 
 def test_prepare_downloads_the_ticker_details_once():

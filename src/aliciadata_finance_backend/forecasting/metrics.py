@@ -1,10 +1,11 @@
 """
-Forecast accuracy metrics for all_forecasts_metadata.yml (see
-docs/INTERFACE_CONTRACT.md): how well the ARIMA, ARIMAX, and naive
-forecasts in all_forecasts.csv did over the most recent days with an actual
-close.
+Forecast accuracy metrics for all_forecasts_metadata.yml and
+forecast_skill.csv (see docs/INTERFACE_CONTRACT.md): how well the ARIMA,
+ARIMAX (one model per exogenous variable), and naive forecasts in
+all_forecasts.csv did over the most recent days with an actual close.
 
-Everything here is pure except write_forecast_metadata(). Metrics are
+Everything here is pure except write_forecast_metadata(),
+write_forecast_skill(), and verify_forecast_skill_file(). Metrics are
 computed from the forecasts table exactly as written to the CSV, so they
 describe the same numbers the frontend sees.
 
@@ -25,7 +26,14 @@ Definitions, per ticker T, over the evaluated rows:
   comparisons on those same rows: vs_naive (ARIMAX MAE / naive MAE) and
   vs_arima (ARIMAX MAE / ARIMA MAE), each with its skill, 1 - relative_mae.
   vs_arima below 1 means the exogenous variables helped over ARIMA on those
-  days.
+  days. Each ARIMAX model is scored this way on its own.
+- forecast_skill.csv (forecast_skill_table()) compares every model of a
+  ticker on one set of days: those on which ARIMA, every ARIMAX model, the
+  naive forecast, and the actual are all present. Each model's relative_mae
+  there is its MAE / naive MAE on those days, so the ARIMA and ARIMAX rows
+  of a ticker are directly comparable. ar_p and ma_q are the order the
+  model chose most often on those days (orders are chosen again every day),
+  and order_share is the fraction of those days it was chosen.
 """
 
 import math
@@ -114,13 +122,15 @@ def relative_mae(model_mae: float | None, baseline_mae: float | None) -> dict:
     return {"relative_mae": None, "skill": None}
 
 
-def arimax_metrics(with_actual: pd.DataFrame, ticker: str) -> dict:
+def arimax_metrics(
+    with_actual: pd.DataFrame, ticker: str, model_key: str = "arimax"
+) -> dict:
     """
-    ARIMAX metrics for one ticker over the same candidate rows as
-    ticker_metrics() (the last eval_days rows with an actual close), scored
-    only where ARIMAX, ARIMA, the naive forecast, and the actual are all
-    present, so the three models are compared on exactly the same days. Pure
-    function.
+    Metrics of one ARIMAX model for one ticker over the same candidate rows
+    as ticker_metrics() (the last eval_days rows with an actual close),
+    scored only where that ARIMAX model, ARIMA, the naive forecast, and the
+    actual are all present, so the three models are compared on exactly the
+    same days. Other ARIMAX models are ignored. Pure function.
 
     Those days are normally the same as ARIMA's. They are fewer when an
     exogenous value that a row's ARIMAX forecast needed was missing; then the
@@ -131,11 +141,15 @@ def arimax_metrics(with_actual: pd.DataFrame, ticker: str) -> dict:
     ----------
     with_actual : pd.DataFrame
         The forecasts table restricted to the rows ticker_metrics()
-        considers, with T_arimax, T_arima, T_naive, and T columns for this
-        ticker.
+        considers, with T_<model_key>, T_arima, T_naive, and T columns for
+        this ticker.
 
     ticker : str
         The ticker T, as in the column names.
+
+    model_key : str, optional
+        The ARIMAX model's key, its column suffix (ExogenousVariable
+        model_key). Defaults to "arimax".
 
     Returns
     -------
@@ -145,7 +159,7 @@ def arimax_metrics(with_actual: pd.DataFrame, ticker: str) -> dict:
         with relative_mae (ARIMAX MAE / the other model's MAE on the same
         days) and skill (1 - relative_mae).
     """
-    arimax = with_actual[f"{ticker}_arimax"]
+    arimax = with_actual[f"{ticker}_{model_key}"]
     arima = with_actual[f"{ticker}_arima"]
     naive = with_actual[f"{ticker}_naive"]
     actual = with_actual[ticker]
@@ -166,23 +180,38 @@ def arimax_metrics(with_actual: pd.DataFrame, ticker: str) -> dict:
     }
 
 
-def ticker_metrics(forecasts_df: pd.DataFrame, ticker: str, eval_days: int) -> dict:
+def _scored_rows(forecasts_df: pd.DataFrame, ticker: str, eval_days: int) -> pd.DataFrame:
+    """
+    The rows of the forecasts table a ticker is scored on: its last
+    eval_days rows that have an actual close. The live forecast (no actual
+    yet) is never among them.
+    """
+    return forecasts_df.loc[forecasts_df[ticker].notna()].tail(eval_days)
+
+
+def ticker_metrics(
+    forecasts_df: pd.DataFrame,
+    ticker: str,
+    eval_days: int,
+    model_keys: tuple[str, ...] = ("arimax",),
+) -> dict:
     """
     Metrics for one ticker over the last eval_days rows that have an actual
     close. Of those, only rows that also have both an ARIMA and a naive
     forecast are scored, so both models are compared on exactly the same
     days. The live forecast (no actual yet) is never scored. Pure function.
 
-    If the table has a T_arimax column, an arimax block is added
-    (arimax_metrics()), scored on its own complete rows among the same
-    candidate rows. The ARIMA and naive metrics do not depend on it.
+    For each ARIMAX model in model_keys whose column T_<model_key> is in
+    the table, a block keyed by model_key is added (arimax_metrics()),
+    scored on its own complete rows among the same candidate rows. The ARIMA
+    and naive metrics do not depend on them.
 
     Parameters
     ----------
     forecasts_df : pd.DataFrame
         The forecasts table as written to all_forecasts.csv, indexed by
         pred_date, with columns T_arima, T_naive and T for this ticker, and
-        optionally T_arimax.
+        optionally T_<model_key> for each ARIMAX model.
 
     ticker : str
         The ticker T, as in the column names.
@@ -191,13 +220,16 @@ def ticker_metrics(forecasts_df: pd.DataFrame, ticker: str, eval_days: int) -> d
         Number of most recent days with an actual close to consider
         (TimeSeriesConfig.evaluation_window_length).
 
+    model_keys : tuple[str, ...], optional
+        The ARIMAX models' keys (ExogenousVariable.model_key). Defaults to
+        ("arimax",).
+
     Returns
     -------
     dict
         Nested metrics for the YAML file (see docs/INTERFACE_CONTRACT.md).
     """
-    actual_all = forecasts_df[ticker]
-    with_actual = forecasts_df.loc[actual_all.notna()].tail(eval_days)
+    with_actual = _scored_rows(forecasts_df, ticker, eval_days)
     arima = with_actual[f"{ticker}_arima"]
     naive = with_actual[f"{ticker}_naive"]
     actual = with_actual[ticker]
@@ -224,8 +256,9 @@ def ticker_metrics(forecasts_df: pd.DataFrame, ticker: str, eval_days: int) -> d
         },
         "naive": naive_errors,
     }
-    if f"{ticker}_arimax" in with_actual.columns:
-        metrics["arimax"] = arimax_metrics(with_actual, ticker)
+    for key in model_keys:
+        if f"{ticker}_{key}" in with_actual.columns:
+            metrics[key] = arimax_metrics(with_actual, ticker, key)
     return metrics
 
 
@@ -233,8 +266,8 @@ def arimax_model_block(
     training_window_returns: int, exogenous_variables: tuple[ExogenousVariable, ...]
 ) -> dict:
     """
-    How the ARIMAX forecasts are made (see forecasting/arimax_models.py), for
-    models.arimax. Pure function.
+    How one ARIMAX model's forecasts are made (see
+    forecasting/arimax_models.py), for models.<model_key>. Pure function.
 
     Parameters
     ----------
@@ -242,7 +275,8 @@ def arimax_model_block(
         Daily log returns in each training window.
 
     exogenous_variables : tuple[ExogenousVariable, ...]
-        The regressors, in the order they are used. At least one.
+        The model's regressors, in the order they are used. At least one;
+        the pipeline gives each model exactly one.
     """
     max_lag = max(v.lag for v in exogenous_variables)
     return {
@@ -295,9 +329,9 @@ def models_block(
         order is scored.
 
     exogenous_variables : tuple[ExogenousVariable, ...], optional
-        The ARIMAX regressors. If any are given, an arimax block is added
-        (arimax_model_block()); otherwise only arima and naive are
-        described.
+        The ARIMAX regressors, one ARIMAX model each. Each adds a block keyed
+        by its model_key (arimax_model_block() with that variable alone);
+        with none, only arima and naive are described.
     """
     blocks = {
         "arima": {
@@ -322,9 +356,9 @@ def models_block(
             "description": "the most recent observed close (random walk)",
         },
     }
-    if exogenous_variables:
-        blocks["arimax"] = arimax_model_block(
-            training_window_returns, tuple(exogenous_variables)
+    for variable in exogenous_variables:
+        blocks[variable.model_key] = arimax_model_block(
+            training_window_returns, (variable,)
         )
     return blocks
 
@@ -342,9 +376,9 @@ def build_forecast_metadata(
     """
     Build the contents of all_forecasts_metadata.yml. Pure function.
 
-    Tickers whose forecasts include T_arimax get an arimax block of metrics
-    (see ticker_metrics()); models.arimax describes the model when
-    exogenous_variables is not empty.
+    Each ARIMAX model (one per exogenous variable) is described in
+    models.<model_key>, and tickers whose forecasts include T_<model_key>
+    get a block of its metrics under the same key (see ticker_metrics()).
 
     Parameters
     ----------
@@ -381,7 +415,11 @@ def build_forecast_metadata(
         for t in tickers
         if {t, f"{t}_arima", f"{t}_naive"}.issubset(forecasts_df.columns)
     ]
-    per_ticker = {t.lower(): ticker_metrics(forecasts_df, t, eval_days) for t in present}
+    model_keys = tuple(v.model_key for v in exogenous_variables)
+    per_ticker = {
+        t.lower(): ticker_metrics(forecasts_df, t, eval_days, model_keys)
+        for t in present
+    }
     starts = [m["evaluation_start_date"] for m in per_ticker.values() if m["evaluation_start_date"]]
     ends = [m["evaluation_end_date"] for m in per_ticker.values() if m["evaluation_end_date"]]
     return {
@@ -417,3 +455,212 @@ def write_forecast_metadata(metadata: dict, path: str) -> None:
     """
     with open(path, "w") as f:
         yaml.dump(metadata, f, default_flow_style=False)
+
+
+# The exogenous_variable value of the ARIMA rows of forecast_skill.csv, which
+# have no exogenous variable.
+NO_EXOGENOUS_VARIABLE = "n/a"
+# Columns of forecast_skill.csv, in order.
+FORECAST_SKILL_COLUMNS = [
+    "ticker",
+    "exogenous_variable",
+    "ar_p",
+    "ma_q",
+    "order_share",
+    "relative_mae",
+    "n_evaluated",
+]
+# Columns of forecast_skill.csv holding whole numbers, empty when nothing
+# was scored.
+_FORECAST_SKILL_INT_COLUMNS = ["ar_p", "ma_q", "n_evaluated"]
+_FORECAST_SKILL_FLOAT_COLUMNS = ["order_share", "relative_mae"]
+
+
+def most_frequent_order(p: pd.Series, q: pd.Series) -> tuple[int, int, float] | None:
+    """
+    The (p, q) order that occurs most often among paired values, with the
+    fraction of pairs that have it. Ties go to fewer parameters (p + q), then
+    to the lower p, as in ArimaModels.select_order(), so the result is
+    reproducible. Pure function.
+
+    Parameters
+    ----------
+    p, q : pd.Series
+        The orders, one pair per day, on the same index, with no missing
+        values.
+
+    Returns
+    -------
+    tuple[int, int, float] or None
+        (p, q, share), or None when there are no pairs.
+    """
+    if len(p) == 0:
+        return None
+    pairs = list(zip(p.astype(int), q.astype(int)))
+    counts: dict[tuple[int, int], int] = {}
+    for pair in pairs:
+        counts[pair] = counts.get(pair, 0) + 1
+    best = min(counts, key=lambda pq: (-counts[pq], pq[0] + pq[1], pq[0]))
+    return best[0], best[1], counts[best] / len(pairs)
+
+
+def forecast_skill_table(
+    forecasts_df: pd.DataFrame,
+    tickers: list[str],
+    eval_days: int,
+    exogenous_variables: tuple[ExogenousVariable, ...] = (),
+) -> pd.DataFrame:
+    """
+    The contents of forecast_skill.csv: one row per ticker and model (ARIMA,
+    then one ARIMAX model per exogenous variable, in configured order), each
+    model's skill against the naive forecast. Pure function.
+
+    For each ticker, the candidate rows are those ticker_metrics() considers
+    (its last eval_days rows with an actual close). Of those, only the days
+    on which the actual, the naive forecast, ARIMA, and every ARIMAX model
+    of the table are all present are scored, so every model of a ticker is
+    scored on exactly the same days. They are normally all the candidate
+    rows; a day is dropped when a model has no forecast on it (for example
+    because its exogenous variable's value was missing).
+
+    Parameters
+    ----------
+    forecasts_df : pd.DataFrame
+        The forecasts table as written to all_forecasts.csv, indexed by
+        pred_date.
+
+    tickers : list[str]
+        Tickers to report, in row order. Tickers without T_arima, T_naive
+        and T columns are skipped.
+
+    eval_days : int
+        Number of most recent days with an actual close to consider
+        (TimeSeriesConfig.evaluation_window_length).
+
+    exogenous_variables : tuple[ExogenousVariable, ...], optional
+        The ARIMAX models' variables. A model whose column T_<model_key> is
+        not in the table is left out for that ticker.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns FORECAST_SKILL_COLUMNS, one row per ticker and model:
+        ticker (uppercase, as configured); exogenous_variable (the variable's
+        symbol, or NO_EXOGENOUS_VARIABLE for ARIMA); ar_p and ma_q (the
+        order the model chose most often on the scored days, from
+        most_frequent_order(); its p is the AR order and its q the MA order,
+        of ARMA errors for ARIMAX); order_share (the fraction of the scored
+        days on which that order was chosen, 0 to 1); relative_mae (the
+        model's MAE / the naive forecast's MAE on the scored days; below 1
+        means the model was more accurate); and n_evaluated (the number of
+        scored days). When no day is scored, ar_p, ma_q, order_share, and
+        relative_mae are missing; relative_mae is also missing when the
+        naive MAE is 0.
+    """
+    rows = []
+    for ticker in tickers:
+        if not {ticker, f"{ticker}_arima", f"{ticker}_naive"}.issubset(
+            forecasts_df.columns
+        ):
+            continue
+        with_actual = _scored_rows(forecasts_df, ticker, eval_days)
+        models = [("arima", NO_EXOGENOUS_VARIABLE)] + [
+            (v.model_key, v.symbol)
+            for v in exogenous_variables
+            if f"{ticker}_{v.model_key}" in with_actual.columns
+        ]
+        actual = with_actual[ticker]
+        naive = with_actual[f"{ticker}_naive"]
+        complete = actual.notna() & naive.notna()
+        for key, _ in models:
+            complete &= with_actual[f"{ticker}_{key}"].notna()
+        scored = with_actual.loc[complete]
+        naive_mae = error_metrics(scored[f"{ticker}_naive"], scored[ticker])["mae"]
+        for key, exogenous_variable in models:
+            column = f"{ticker}_{key}"
+            mae = error_metrics(scored[column], scored[ticker])["mae"]
+            order = most_frequent_order(scored[f"{column}_p"], scored[f"{column}_q"])
+            p, q, share = order if order is not None else (None, None, None)
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "exogenous_variable": exogenous_variable,
+                    "ar_p": p,
+                    "ma_q": q,
+                    "order_share": share,
+                    "relative_mae": relative_mae(mae, naive_mae)["relative_mae"],
+                    "n_evaluated": len(scored),
+                }
+            )
+    table = pd.DataFrame(rows, columns=FORECAST_SKILL_COLUMNS)
+    for column in _FORECAST_SKILL_INT_COLUMNS:
+        table[column] = table[column].astype("Int64")
+    for column in _FORECAST_SKILL_FLOAT_COLUMNS:
+        table[column] = table[column].astype(float)
+    return table
+
+
+def read_forecast_skill(path: str) -> pd.DataFrame:
+    """
+    Read forecast_skill.csv as written by write_forecast_skill(), keeping
+    NO_EXOGENOUS_VARIABLE ("n/a") as text: pandas' default would read it as
+    a missing value. Only empty cells are missing.
+    """
+    table = pd.read_csv(
+        path,
+        keep_default_na=False,
+        na_values=[""],
+        dtype={"ticker": str, "exogenous_variable": str},
+    )
+    for column in _FORECAST_SKILL_INT_COLUMNS:
+        table[column] = table[column].astype("Int64")
+    for column in _FORECAST_SKILL_FLOAT_COLUMNS:
+        table[column] = table[column].astype(float)
+    return table
+
+
+def write_forecast_skill(table: pd.DataFrame, path: str) -> None:
+    """
+    Write forecast_skill.csv: a header row and one row per ticker and model,
+    in the columns of FORECAST_SKILL_COLUMNS, with no index column. Missing
+    values are empty cells. Overwrites the file. Its folder must exist.
+    """
+    table[FORECAST_SKILL_COLUMNS].to_csv(path, index=False)
+
+
+def verify_forecast_skill_file(path: str, table: pd.DataFrame) -> None:
+    """
+    Read back a written forecast_skill.csv (read_forecast_skill()) and check
+    that it has exactly the columns of FORECAST_SKILL_COLUMNS, in order, and
+    the same rows as table, raising ValueError (before anything is uploaded)
+    if it does not. Floats are compared to a relative tolerance of 1e-12,
+    for the round trip through text.
+    """
+    loaded = read_forecast_skill(path)
+    if list(loaded.columns) != FORECAST_SKILL_COLUMNS or len(loaded) != len(table):
+        raise ValueError(f"{path} does not read back as the forecast skill written.")
+    expected = table[FORECAST_SKILL_COLUMNS].reset_index(drop=True)
+    for column in ["ticker", "exogenous_variable"]:
+        if list(loaded[column]) != list(expected[column]):
+            raise ValueError(
+                f"{path} does not read back as the forecast skill written "
+                f"(column {column})."
+            )
+    for column in _FORECAST_SKILL_INT_COLUMNS:
+        if not loaded[column].equals(expected[column].astype("Int64")):
+            raise ValueError(
+                f"{path} does not read back as the forecast skill written "
+                f"(column {column})."
+            )
+    for column in _FORECAST_SKILL_FLOAT_COLUMNS:
+        if not np.allclose(
+            loaded[column].to_numpy(dtype=float),
+            expected[column].to_numpy(dtype=float),
+            rtol=1e-12,
+            atol=0.0,
+            equal_nan=True,
+        ):
+            raise ValueError(
+                f"{path} does not read back as the forecast skill written "
+                f"(column {column})."
+            )

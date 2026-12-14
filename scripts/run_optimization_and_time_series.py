@@ -308,7 +308,7 @@ def run_backfill_mode(args: argparse.Namespace, config: ModelingConfig) -> int:
         refresh_data=args.refresh_data,
         sessions_getter=nyse_sessions_ending,
         risk_free_history_getter=load_risk_free_history,
-        exogenous_symbols=config.exogenous_symbols,
+        exogenous_variables=config.exogenous_variables,
     )
     log_path = backfill_log_path(started)
     results = run_backfill(
