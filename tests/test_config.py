@@ -18,6 +18,7 @@ from aliciadata_finance_backend.config import (
     MIN_BACKTEST_EVALUATION_DAYS,
     MIN_BACKTEST_TRAINING_RETURNS,
     MIN_TRAINING_WINDOW_LENGTH,
+    TREASURY_YIELD_SERIES,
     ConfigError,
     ExogenousVariable,
     ModelingConfig,
@@ -26,6 +27,9 @@ from aliciadata_finance_backend.config import (
     TimeSeriesConfig,
     load_config,
     parse_config,
+)
+from aliciadata_finance_backend.data.ticker_download_manager import (
+    TickerDownloadManager,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -54,13 +58,34 @@ PORTFOLIO_YAML = (
     "    source: massive\n"
     "    transform: log_return\n"
     "    lag: 1\n"
+    "    model_key: arimax\n"
 )
 BACKTEST = {
     "training_window_returns": 252,
     "evaluation_window_length": 250,
     "rebalance_interval_sessions": 5,
 }
-SPX = {"symbol": "I:SPX", "source": "massive", "transform": "log_return", "lag": 1}
+SPX = {
+    "symbol": "I:SPX",
+    "source": "massive",
+    "transform": "log_return",
+    "lag": 1,
+    "model_key": "arimax",
+}
+VIX = {
+    "symbol": "I:VIX",
+    "source": "massive",
+    "transform": "log_level",
+    "lag": 1,
+    "model_key": "arimax_vix",
+}
+YIELD_3M = {
+    "symbol": "yield_3_month",
+    "source": "massive_treasury_yields",
+    "transform": "difference",
+    "lag": 2,
+    "model_key": "arimax_yield3m",
+}
 
 
 def raw(
@@ -424,7 +449,7 @@ def test_exogenous_symbol_must_be_a_non_empty_string(symbol):
         ("source", "fred"),  # Not supported yet.
         ("source", "Massive"),
         ("transform", "level"),
-        ("transform", "difference"),  # Not supported yet.
+        ("transform", "log_difference"),
     ],
 )
 def test_exogenous_source_and_transform_must_be_supported(key, value):
@@ -432,11 +457,69 @@ def test_exogenous_source_and_transform_must_be_supported(key, value):
         parse_config(raw(exogenous=[{**SPX, key: value}]))
 
 
-@pytest.mark.parametrize("lag", [0, -1, 2])
+@pytest.mark.parametrize("lag", [0, -1, 3])
 def test_exogenous_lag_must_be_supported(lag):
-    # 0 would be look-ahead; only 1 is supported for now.
+    # 0 would be look-ahead; only 1 and 2 are supported for now.
     with pytest.raises(ConfigError, match="lag must be"):
         parse_config(raw(exogenous=[{**SPX, "lag": lag}]))
+
+
+def test_every_supported_source_transform_and_lag_is_accepted():
+    config = parse_config(raw(exogenous=[dict(SPX), dict(VIX), dict(YIELD_3M)]))
+    assert config.exogenous_variables == (
+        ExogenousVariable(**SPX),
+        ExogenousVariable(**VIX),
+        ExogenousVariable(**YIELD_3M),
+    )
+    assert [v.model_key for v in config.exogenous_variables] == [
+        "arimax",
+        "arimax_vix",
+        "arimax_yield3m",
+    ]
+
+
+@pytest.mark.parametrize("symbol", ["I:SPX", "yield_4_month", "DTB3"])
+def test_treasury_yield_symbol_must_be_a_series(symbol):
+    with pytest.raises(ConfigError, match=r"symbol must be one of"):
+        parse_config(raw(exogenous=[{**YIELD_3M, "symbol": symbol}]))
+
+
+def test_treasury_yield_series_match_the_download_columns():
+    assert TickerDownloadManager.TREASURY_YIELD_COLUMNS == list(TREASURY_YIELD_SERIES)
+
+
+@pytest.mark.parametrize(
+    "model_key",
+    [
+        "",
+        "arima",  # ARIMA's own suffix.
+        "ARIMAX",
+        "arimax_",
+        "arimax_p",  # Would end like an order column.
+        "arimax_vix_q",
+        "arimax_3m",  # A word must start with a letter.
+        "arimax-vix",
+        "xarimax",
+        None,
+        5,
+    ],
+)
+def test_model_key_must_match_the_pattern(model_key):
+    with pytest.raises(ConfigError, match="model_key must be 'arimax'"):
+        parse_config(raw(exogenous=[{**SPX, "model_key": model_key}]))
+
+
+@pytest.mark.parametrize(
+    "model_key", ["arimax", "arimax_vix", "arimax_yield3m", "arimax_a1_b2"]
+)
+def test_valid_model_keys_are_accepted(model_key):
+    config = parse_config(raw(exogenous=[{**SPX, "model_key": model_key}]))
+    assert config.exogenous_variables[0].model_key == model_key
+
+
+def test_model_keys_must_be_unique():
+    with pytest.raises(ConfigError, match="model_key arimax more than once"):
+        parse_config(raw(exogenous=[dict(SPX), {**VIX, "model_key": "arimax"}]))
 
 
 @pytest.mark.parametrize("lag", [1.0, "1", True, None])
@@ -451,8 +534,7 @@ def test_exogenous_symbols_must_be_unique():
 
 
 def test_several_exogenous_variables_keep_their_order():
-    vix = {**SPX, "symbol": "I:VIX"}
-    config = parse_config(raw(exogenous=[vix, dict(SPX)]))
+    config = parse_config(raw(exogenous=[dict(VIX), dict(SPX)]))
     assert config.exogenous_symbols == ("I:VIX", "I:SPX")
 
 
