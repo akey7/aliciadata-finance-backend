@@ -17,6 +17,7 @@ import yaml
 
 from conftest import SYNTHETIC_TICKERS, make_long_prices
 from aliciadata_finance_backend import pipeline
+from aliciadata_finance_backend.optimization.portfolio import RISK_FREE_SERIES
 from aliciadata_finance_backend.optimization.workflow import InvariantError
 from aliciadata_finance_backend.config import (
     ExogenousVariable,
@@ -25,12 +26,18 @@ from aliciadata_finance_backend.config import (
     TimeSeriesConfig,
 )
 from aliciadata_finance_backend.data.prices import pivot_close_wide
+from aliciadata_finance_backend.forecasting.metrics import (
+    FORECAST_SKILL_COLUMNS,
+    read_forecast_skill,
+)
 from aliciadata_finance_backend.pipeline import (
     EXOGENOUS_DOWNLOAD_FOLDER,
     PORTFOLIO_FOLDER_ENV,
     TICKER_DETAILS_FOLDER,
+    TREASURY_YIELDS_FOLDER,
     TIME_SERIES_FOLDER_ENV,
     first_rebalance_date,
+    load_risk_free_history,
     price_download_sessions,
     required_sessions,
     run_pipeline,
@@ -50,6 +57,7 @@ TS_FOLDER = "test-time-series"
 PO_FOLDER = "test-portfolio"
 STUB_UPLIFT = 1.01  # Fake ARIMA forecast = 1 % above the previous close.
 STUB_ARIMAX_UPLIFT = 0.99  # Fake ARIMAX forecast = 1 % below it.
+STUB_EXTRA_UPLIFT = 1.005  # Fake forecast of any other ARIMAX model.
 # A representative configuration (252 closes, 20 scored days). The tests do
 # not depend on the values in config/modeling_and_optimization.yml.
 TS_CONFIG = TimeSeriesConfig(training_window_length=252, evaluation_window_length=20)
@@ -80,13 +88,15 @@ PRICE_DOWNLOAD_SESSIONS = price_download_sessions(TS_CONFIG, BT_CONFIG)
 N_SESSIONS = PRICE_DOWNLOAD_SESSIONS
 
 
-def fake_risk_free_history(dm, first_date: pd.Timestamp) -> pd.DataFrame:
+def fake_risk_free_history(
+    tdm, first_date: pd.Timestamp, *, refresh_data: bool = False
+) -> pd.DataFrame:
     # Covers every session of the synthetic prices, starting before them, and
     # changes daily, so a rate from the wrong date is visible. first_date is
     # ignored; test_risk_free_history_is_requested_from_the_first_rebalance
     # checks it.
     dates = pd.bdate_range("2026-06-01", periods=N_SESSIONS + 60)
-    return pd.DataFrame({"DTB3": np.linspace(3.0, 5.0, len(dates))}, index=dates)
+    return pd.DataFrame({RISK_FREE_SERIES: np.linspace(3.0, 5.0, len(dates))}, index=dates)
 
 
 def fake_sessions(last_session: pd.Timestamp, n_sessions: int) -> pd.DatetimeIndex:
@@ -197,17 +207,23 @@ def exogenous_values(
 class FakeTrainer:
     """
     Produces a forecasts table shaped like ArimaWalkForward's: one row per
-    window end's next session plus the live row, with T_arima, T_arimax,
+    window end's next session plus the live row, with T_arima, T_arimax (and
+    T_<key> for each of extra_model_keys), each with its order columns,
     T_naive (the previous close) and T (the actual, empty on the live row).
     Records the prices of every call in calls and its exogenous values in
     exogenous_calls.
     """
 
     def __init__(
-        self, fail: bool = False, training_window_returns: int = TRAINING_WINDOW_RETURNS
+        self,
+        fail: bool = False,
+        training_window_returns: int = TRAINING_WINDOW_RETURNS,
+        extra_model_keys: tuple[str, ...] = (),
     ):
         self.fail = fail
         self.training_window_returns = training_window_returns
+        # ARIMAX models beyond the S&P 500 one, as T_<key> columns.
+        self.extra_model_keys = extra_model_keys
         self.calls: list[pd.DataFrame] = []
         self.exogenous_calls: list[pd.DataFrame | None] = []
 
@@ -227,10 +243,22 @@ class FakeTrainer:
         for t in df.columns:
             naive = df.loc[window_ends, t].to_numpy()
             out[f"{t}_arima"] = STUB_UPLIFT * naive
+            add_orders(out, f"{t}_arima", (1, 0))
             out[f"{t}_arimax"] = STUB_ARIMAX_UPLIFT * naive
+            add_orders(out, f"{t}_arimax", (0, 0))
+            for key in self.extra_model_keys:
+                out[f"{t}_{key}"] = STUB_EXTRA_UPLIFT * naive
+                add_orders(out, f"{t}_{key}", (0, 1))
             out[f"{t}_naive"] = naive
             out[t] = df[t].reindex(out.index).to_numpy()
         return out
+
+
+def add_orders(out: pd.DataFrame, column: str, order: tuple[int, int]) -> None:
+    """The _p, _d, and _q columns of a forecast column, one order every row."""
+    p, q = order
+    for suffix, value in (("_p", p), ("_d", 1), ("_q", q)):
+        out[column + suffix] = pd.array([value] * len(out), dtype="Int64")
 
 
 class FakeUploader:
@@ -282,7 +310,7 @@ def expected_as_of() -> str:
     return wide_prices().index[-1].strftime("%Y-%m-%d")
 
 
-def test_full_run_writes_seven_files_and_uploads_in_order(upload_env, deps):
+def test_full_run_writes_eight_files_and_uploads_in_order(upload_env, deps):
     _, _, uploader, kwargs = deps
     result = run_pipeline(**kwargs)
     as_of = expected_as_of()
@@ -290,6 +318,7 @@ def test_full_run_writes_seven_files_and_uploads_in_order(upload_env, deps):
     for path in (
         result.forecasts_path,
         result.forecasts_metadata_path,
+        result.forecast_skill_path,
         result.plot_data_path,
         result.metadata_path,
         result.backtest_daily_path,
@@ -301,6 +330,7 @@ def test_full_run_writes_seven_files_and_uploads_in_order(upload_env, deps):
     assert [key for _, key in uploader.calls] == [
         f"{TS_FOLDER}/{as_of}/all_forecasts.csv",
         f"{TS_FOLDER}/{as_of}/all_forecasts_metadata.yml",
+        f"{TS_FOLDER}/{as_of}/forecast_skill.csv",
         f"{PO_FOLDER}/{as_of}/portfolio_optimization_plot_data.h5",
         f"{PO_FOLDER}/{as_of}/portfolio_backtest_daily.csv",
         f"{PO_FOLDER}/{as_of}/portfolio_backtest_metadata.yml",
@@ -323,6 +353,7 @@ def test_local_layout_mirrors_object_keys(upload_env, deps, tmp_path):
     _, _, uploader, kwargs = deps
     run_pipeline(**kwargs)
     kinds_and_folders = [
+        ("time_series", TS_FOLDER),
         ("time_series", TS_FOLDER),
         ("time_series", TS_FOLDER),
         ("portfolio_optimization", PO_FOLDER),
@@ -425,7 +456,7 @@ def test_short_cached_download_is_downloaded_again_once(upload_env, deps):
     assert [call["use_cache"] for call in tdm.calls] == [True, False]
     (window,) = trainer.calls
     assert len(window) == ARIMA_WINDOW_SESSIONS
-    assert len(uploader.calls) == 7
+    assert len(uploader.calls) == 8
     assert result.as_of == expected_as_of()
 
 
@@ -471,7 +502,11 @@ def test_optimization_uses_the_last_rate_dated_before_the_as_of_date(upload_env,
     history = fake_risk_free_history(None, pd.Timestamp("2026-06-01"))
     previous_session = wide_prices().index[-2].normalize()
     assert rate["risk_free_rate_date"] == str(previous_session)
-    assert rate["risk_free_rate"] == pytest.approx(history.loc[previous_session, "DTB3"])
+    assert rate["risk_free_rate"] == pytest.approx(
+        history.loc[previous_session, RISK_FREE_SERIES]
+    )
+    assert rate["source"] == "massive"
+    assert rate["series"] == "yield_3_month"
     assert rate["daily_risk_free_rate"] == pytest.approx(rate["risk_free_rate"] / 252)
 
 
@@ -500,7 +535,7 @@ def test_cached_forecasts_skip_training(upload_env, deps):
     assert second.trained_arima is False
     with open(second.forecasts_path) as f:
         assert f.read() == cached
-    assert len(uploader.calls) == 14  # The cached file is still uploaded.
+    assert len(uploader.calls) == 16  # The cached file is still uploaded.
 
 
 def test_cached_forecasts_with_other_scored_days_are_retrained(upload_env, deps):
@@ -636,25 +671,41 @@ def test_upload_failure_stops_before_completion_marker(upload_env, deps):
     assert [k.rsplit("/", 1)[-1] for k in keys] == [
         "all_forecasts.csv",
         "all_forecasts_metadata.yml",
+        "forecast_skill.csv",
     ]
 
 
 def test_optimization_failure_uploads_nothing_but_keeps_forecast_cache(
-    upload_env, deps
+    upload_env, deps, monkeypatch
 ):
     _, _, uploader, kwargs = deps
 
-    def failing_rf(dm, first_date):
-        raise RuntimeError("risk-free rate unavailable")
+    def failing_optimization(*args, **kwargs):
+        raise RuntimeError("optimization failed")
 
-    kwargs["risk_free_history_getter"] = failing_rf
-    with pytest.raises(RuntimeError, match="risk-free rate"):
+    monkeypatch.setattr(pipeline, "run_portfolio_optimization", failing_optimization)
+    with pytest.raises(RuntimeError, match="optimization failed"):
         run_pipeline(**kwargs)
     assert uploader.calls == []
     forecasts = os.path.join(
         kwargs["output_root"], "time_series", expected_as_of(), "all_forecasts.csv"
     )
     assert os.path.isfile(forecasts)  # A retry will not retrain ARIMA.
+
+
+def test_treasury_yields_failure_stops_the_run_before_training(upload_env, deps):
+    # The yields are loaded before the forecasts, because a Treasury yield
+    # exogenous variable needs them, so a failure costs no ARIMA training.
+    _, trainer, uploader, kwargs = deps
+
+    def failing_rf(tdm, first_date, *, refresh_data=False):
+        raise RuntimeError("risk-free rate unavailable")
+
+    kwargs["risk_free_history_getter"] = failing_rf
+    with pytest.raises(RuntimeError, match="risk-free rate"):
+        run_pipeline(**kwargs)
+    assert uploader.calls == []
+    assert trainer.calls == []
 
 
 # The portfolio backtest
@@ -717,23 +768,47 @@ def test_backtest_scores_its_own_days_ending_with_the_forecasts(upload_env, deps
     assert len(daily) == BACKTEST_DAYS + 1
 
 
-def test_risk_free_history_is_requested_from_the_first_rebalance(upload_env, deps):
-    # The earliest optimization is the backtest's first rebalance, at the
-    # close where wealth is $1.00; the history must reach back before it.
+def test_treasury_yields_are_requested_from_the_earliest_need(upload_env, deps):
+    # The yields must reach back before the earlier of the backtest's first
+    # rebalance (the earliest optimization, at the close where wealth is
+    # $1.00) and the first session of the forecasts' data (for a Treasury
+    # yield exogenous variable). Here the forecasts' data starts earlier.
     _, _, _, kwargs = deps
     requested = []
 
-    def recording_rf(dm, first_date):
+    def recording_rf(tdm, first_date, *, refresh_data=False):
         requested.append(first_date)
-        return fake_risk_free_history(dm, first_date)
+        return fake_risk_free_history(tdm, first_date)
 
     kwargs["risk_free_history_getter"] = recording_rf
     result = run_pipeline(**kwargs)
     meta = load_backtest_metadata(result)
-    assert len(requested) == 1
+    assert len(requested) == 1  # Loaded once, for both uses.
     first_rebalance = meta["rebalances"][0]["date"]
-    assert requested[0].strftime("%Y-%m-%d") == first_rebalance
     assert first_rebalance == meta["evaluation_window"]["initial_wealth_date"]
+    first_forecast_session = wide_prices().index[-ARIMA_WINDOW_SESSIONS]
+    assert first_forecast_session.strftime("%Y-%m-%d") < first_rebalance
+    assert requested[0] == first_forecast_session
+
+
+def test_treasury_yields_first_date_is_the_earlier_need():
+    wide = wide_prices()
+    first_rebalance = first_rebalance_date(wide, BT_CONFIG)
+    first_forecast_session = wide.index[-ARIMA_WINDOW_SESSIONS]
+    assert pipeline.treasury_yields_first_date(wide, TS_CONFIG, BT_CONFIG) == min(
+        first_rebalance, first_forecast_session
+    )
+    # With the shortest forecast window (31 sessions) and a backtest scoring
+    # more days than that, the first rebalance is the earlier need.
+    short = TimeSeriesConfig(training_window_length=30, evaluation_window_length=1)
+    long_backtest = PortfolioBacktestConfig(
+        training_window_returns=200,
+        evaluation_window_length=40,
+        rebalance_interval_sessions=5,
+    )
+    rebalance = first_rebalance_date(wide, long_backtest)
+    assert rebalance < wide.index[-short.arima_window_sessions]
+    assert pipeline.treasury_yields_first_date(wide, short, long_backtest) == rebalance
 
 
 def test_backtest_days_flow_from_the_config(upload_env, deps):
@@ -1454,3 +1529,261 @@ def test_ticker_names_are_uploaded_before_the_completion_marker(upload_env, deps
     names = [key.rsplit("/", 1)[-1] for _, key in uploader.calls]
     assert names.index("ticker_names.yml") == len(names) - 2
     assert names[-1] == "optimization_metadata.yml"
+
+
+# Risk-free rate history (Massive.com treasury yields)
+
+
+def test_refresh_data_is_passed_to_the_risk_free_history(upload_env, deps):
+    _, _, _, kwargs = deps
+    refresh = []
+
+    def recording_rf(tdm, first_date, *, refresh_data=False):
+        refresh.append(refresh_data)
+        return fake_risk_free_history(tdm, first_date)
+
+    kwargs["risk_free_history_getter"] = recording_rf
+    run_pipeline(refresh_data=True, **kwargs)
+    assert refresh == [True]
+
+
+class FakeYieldsManager:
+    """Stands in for TickerDownloadManager.get_treasury_yields()."""
+
+    def __init__(self, cached: pd.DataFrame | None, downloaded: pd.DataFrame):
+        self.cached = cached
+        self.downloaded = downloaded
+        self.calls: list[tuple[str, str, bool]] = []
+
+    def get_treasury_yields(self, folder_name, date_from, use_cache=True):
+        self.calls.append((folder_name, date_from, use_cache))
+        if use_cache and self.cached is not None:
+            return self.cached
+        return self.downloaded
+
+
+def yields(dates: list[str], rates: list[float]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {RISK_FREE_SERIES: rates, "yield_10_year": [5.0] * len(rates)},
+        index=pd.DatetimeIndex(pd.to_datetime(dates), name="date"),
+    )
+
+
+FIRST_RF_DATE = pd.Timestamp("2026-10-12")
+EARLY = yields(["2026-10-08", "2026-10-09", "2026-10-13"], [4.05, 4.07, 4.06])
+
+
+def test_load_risk_free_history_uses_a_cache_that_reaches_back():
+    tdm = FakeYieldsManager(cached=EARLY, downloaded=yields([], []))
+    assert load_risk_free_history(tdm, FIRST_RF_DATE) is EARLY
+    assert tdm.calls == [(TREASURY_YIELDS_FOLDER, "2026-09-28", True)]
+
+
+def test_load_risk_free_history_downloads_again_when_the_cache_starts_too_late():
+    late = yields(["2026-10-12", "2026-10-13"], [4.05, 4.06])
+    tdm = FakeYieldsManager(cached=late, downloaded=EARLY)
+    assert load_risk_free_history(tdm, FIRST_RF_DATE) is EARLY
+    assert [use_cache for _, _, use_cache in tdm.calls] == [True, False]
+
+
+def test_load_risk_free_history_with_refresh_downloads_once():
+    tdm = FakeYieldsManager(cached=EARLY, downloaded=EARLY)
+    load_risk_free_history(tdm, FIRST_RF_DATE, refresh_data=True)
+    assert [use_cache for _, _, use_cache in tdm.calls] == [False]
+
+
+@pytest.mark.parametrize(
+    "downloaded",
+    [
+        yields([], []),  # Massive.com answered with no rows.
+        yields(["2026-10-12", "2026-10-13"], [4.05, 4.06]),  # Nothing earlier.
+        yields(["2026-10-09"], [np.nan]),  # No 3-month yield.
+    ],
+)
+def test_load_risk_free_history_without_a_yield_before_the_first_date_raises(downloaded):
+    tdm = FakeYieldsManager(cached=None, downloaded=downloaded)
+    with pytest.raises(ValueError, match="yield_3_month.*before 2026-10-12"):
+        load_risk_free_history(tdm, FIRST_RF_DATE)
+
+
+# Several ARIMAX models: the S&P 500, the VIX, and the 3-month Treasury yield
+
+VIX = ExogenousVariable(
+    symbol="I:VIX",
+    source="massive",
+    transform="log_level",
+    lag=1,
+    model_key="arimax_vix",
+)
+YIELD_3M = ExogenousVariable(
+    symbol=RISK_FREE_SERIES,
+    source="massive_treasury_yields",
+    transform="difference",
+    lag=2,
+    model_key="arimax_yield3m",
+)
+THREE_VARIABLES = (EXOGENOUS_VARIABLES[0], VIX, YIELD_3M)
+
+
+@pytest.fixture
+def three_model_deps(deps):
+    """deps, configured with all three exogenous variables."""
+    _, _, uploader, kwargs = deps
+    long_df = make_long_prices(n_sessions=N_SESSIONS)
+    tdm = FakeTickerDownloadManager(
+        long_df,
+        exogenous_df=exogenous_values(long_df, ("I:SPX", "I:VIX")),
+        ticker_details={
+            **TICKER_DETAILS,
+            "I:VIX": ("CBOE Volatility Index", "", "indices"),
+        },
+    )
+    trainer = FakeTrainer(extra_model_keys=("arimax_vix", "arimax_yield3m"))
+    kwargs.update(tdm=tdm, trainer=trainer, exogenous_variables=THREE_VARIABLES)
+    return tdm, trainer, uploader, kwargs
+
+
+def test_treasury_yields_reach_the_trainer_from_the_risk_free_history(
+    three_model_deps,
+):
+    tdm, trainer, _, kwargs = three_model_deps
+    run_pipeline(upload=False, **kwargs)
+    # The index values are downloaded; the yield is not downloaded again.
+    assert [call["symbols"] for call in tdm.exogenous_calls] == [["I:SPX", "I:VIX"]]
+    (window,) = trainer.calls
+    (exogenous,) = trainer.exogenous_calls
+    assert list(exogenous.columns) == ["I:SPX", "I:VIX", RISK_FREE_SERIES]
+    assert window.index.isin(exogenous.index).all()
+    # The yields are on the same 17:00 labels, with the risk-free history's
+    # values.
+    history = fake_risk_free_history(None, pd.Timestamp("2026-06-01"))
+    for label in window.index[-3:]:
+        assert exogenous.loc[label, RISK_FREE_SERIES] == pytest.approx(
+            history.loc[label.normalize(), RISK_FREE_SERIES]
+        )
+
+
+def test_a_missing_yield_session_is_reported_and_the_run_goes_on(
+    three_model_deps, capsys
+):
+    _, _, _, kwargs = three_model_deps
+    last = wide_prices().index[-1].normalize()
+
+    def without_last_yield(tdm, first_date, *, refresh_data=False):
+        # The latest session's yield is published the next day.
+        history = fake_risk_free_history(tdm, first_date)
+        return history[history.index < last]
+
+    kwargs["risk_free_history_getter"] = without_last_yield
+    result = run_pipeline(upload=False, **kwargs)
+    out = capsys.readouterr().out
+    assert f"the exogenous variable {RISK_FREE_SERIES} has no value on 1 of" in out
+    assert os.path.isfile(result.metadata_path)
+
+
+def test_every_model_is_described_scored_and_named(upload_env, three_model_deps):
+    _, _, uploader, kwargs = three_model_deps
+    result = run_pipeline(**kwargs)
+    with open(result.forecasts_metadata_path) as f:
+        meta = yaml.safe_load(f)
+    assert {"arimax", "arimax_vix", "arimax_yield3m"} <= set(meta["models"])
+    for ticker in SYNTHETIC_TICKERS:
+        block = meta["ticker_metrics"][ticker.lower()]
+        assert {"arimax", "arimax_vix", "arimax_yield3m"} <= set(block)
+    names = load_ticker_names_file(result)
+    assert names["I:VIX"] == "CBOE Volatility Index (indices)"
+    assert names[RISK_FREE_SERIES] == (
+        "3-Month U.S. Treasury Yield (constant maturity)"
+    )
+    assert set(names) == set(TICKER_NAMES) | {"I:VIX", RISK_FREE_SERIES}
+    assert len(uploader.calls) == 8
+
+
+def test_forecast_skill_has_one_row_per_ticker_and_model(upload_env, three_model_deps):
+    _, _, _, kwargs = three_model_deps
+    result = run_pipeline(**kwargs)
+    skill = read_forecast_skill(result.forecast_skill_path)
+    assert list(skill.columns) == FORECAST_SKILL_COLUMNS
+    assert len(skill) == 4 * len(SYNTHETIC_TICKERS)
+    assert set(skill["ticker"]) == set(SYNTHETIC_TICKERS)  # Uppercase.
+    for ticker in SYNTHETIC_TICKERS:
+        rows = skill[skill["ticker"] == ticker]
+        assert list(rows["exogenous_variable"]) == [
+            "n/a",
+            "I:SPX",
+            "I:VIX",
+            RISK_FREE_SERIES,
+        ]
+        assert list(rows["ar_p"]) == [1, 0, 0, 0]
+        assert list(rows["ma_q"]) == [0, 0, 1, 1]
+        assert (rows["order_share"] == 1.0).all()
+        assert (rows["n_evaluated"] == EVALUATION_DAYS).all()
+    # The fake forecasts' relative MAEs: each model's error against naive's.
+    with open(result.forecasts_metadata_path) as f:
+        meta = yaml.safe_load(f)
+    for ticker in SYNTHETIC_TICKERS:
+        rows = skill[skill["ticker"] == ticker].set_index("exogenous_variable")
+        block = meta["ticker_metrics"][ticker.lower()]
+        assert rows.loc["n/a", "relative_mae"] == pytest.approx(block["relative_mae"])
+        assert rows.loc["I:SPX", "relative_mae"] == pytest.approx(
+            block["arimax"]["vs_naive"]["relative_mae"]
+        )
+        assert rows.loc["I:VIX", "relative_mae"] == pytest.approx(
+            block["arimax_vix"]["vs_naive"]["relative_mae"]
+        )
+
+
+def test_forecast_skill_is_uploaded_after_the_forecasts_metadata(
+    upload_env, three_model_deps
+):
+    _, _, uploader, kwargs = three_model_deps
+    run_pipeline(**kwargs)
+    names = [key.rsplit("/", 1)[-1] for _, key in uploader.calls]
+    assert names[:3] == [
+        "all_forecasts.csv",
+        "all_forecasts_metadata.yml",
+        "forecast_skill.csv",
+    ]
+    assert names[-1] == "optimization_metadata.yml"
+
+
+def test_cached_forecasts_without_one_model_are_retrained(upload_env, three_model_deps):
+    _, trainer, _, kwargs = three_model_deps
+    first = run_pipeline(**kwargs)
+    old = pd.read_csv(first.forecasts_path, index_col="pred_date")
+    old.drop(columns=[c for c in old.columns if c.endswith("_arimax_vix")]).to_csv(
+        first.forecasts_path
+    )
+    trainer.calls.clear()
+    second = run_pipeline(**kwargs)
+    assert second.trained_arima is True
+    assert len(trainer.calls) == 1
+
+
+def test_load_exogenous_needs_the_treasury_yields_for_a_yield_variable():
+    long_df = make_long_prices(n_sessions=N_SESSIONS)
+    tdm = FakeTickerDownloadManager(long_df)
+    sessions = wide_prices().index[-ARIMA_WINDOW_SESSIONS:]
+    with pytest.raises(ValueError, match="no Treasury yields were given"):
+        pipeline.load_exogenous(
+            tdm,
+            (YIELD_3M,),
+            days_in_past=PRICE_DOWNLOAD_SESSIONS,
+            refresh_data=False,
+            as_of_date=None,
+            sessions=sessions,
+        )
+    # A yield alone downloads no aggregates.
+    yields = fake_risk_free_history(None, sessions[0])
+    exogenous = pipeline.load_exogenous(
+        tdm,
+        (YIELD_3M,),
+        days_in_past=PRICE_DOWNLOAD_SESSIONS,
+        refresh_data=False,
+        as_of_date=None,
+        sessions=sessions,
+        treasury_yields=yields,
+    )
+    assert tdm.exogenous_calls == []
+    assert list(exogenous.columns) == [RISK_FREE_SERIES]
+    assert sessions.isin(exogenous.index).all()

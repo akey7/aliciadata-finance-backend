@@ -150,3 +150,36 @@ def exogenous_gaps(
         present = set(pd.DatetimeIndex(values.index).normalize())
         gaps[symbol] = [day for day in wanted if day not in present]
     return gaps
+
+
+def treasury_yields_wide(
+    yields_df: pd.DataFrame, series: list[str]
+) -> pd.DataFrame:
+    """
+    The Treasury yield series used as exogenous variables, in the form of
+    pivot_close_wide(): one column per series (its name as the symbol), with
+    every timestamp set to 17:00:00 on its date, so they line up with the
+    tickers' prices. Pure function.
+
+    Parameters
+    ----------
+    yields_df : pd.DataFrame
+        As returned by TickerDownloadManager.get_treasury_yields(): indexed by
+        observation date, one column per maturity, in percent per year.
+
+    series : list[str]
+        The series to keep, e.g. ["yield_3_month"]. A series missing from
+        yields_df becomes a column of missing values.
+
+    Returns
+    -------
+    pd.DataFrame
+        The yields, sorted by date. Dates that are not NYSE sessions (the
+        bond market is open on some NYSE holidays) are kept; they are dropped
+        when the values are lined up with a training window.
+    """
+    wide = yields_df.reindex(columns=list(series)).astype(float)
+    index = pd.DatetimeIndex(wide.index).normalize() + pd.Timedelta(hours=17)
+    wide.index = index.rename(None)
+    wide.columns.name = None
+    return wide.sort_index()

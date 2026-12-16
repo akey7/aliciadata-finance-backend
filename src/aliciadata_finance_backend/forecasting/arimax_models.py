@@ -1,7 +1,10 @@
 """
 ARIMAX: one-step-ahead forecasts of a ticker's daily log return from its own
 past and from lagged exogenous variables (such as the S&P 500 index's daily
-log return).
+log return, the log of the VIX, or the daily change of a Treasury yield).
+The walk-forward (ticker_predict.py) fits one ARIMAX model per configured
+variable, each with that variable as its only regressor; the code here
+accepts any number of them.
 
 The model is statsmodels' ARIMA with exog, which is a regression with
 ARMA(p, q) errors, not an ARMA model with the regressors inside the AR
@@ -35,11 +38,16 @@ from aliciadata_finance_backend.config import ExogenousVariable
 from aliciadata_finance_backend.forecasting.arima_models import ArimaModels
 
 # How each transform in config.EXOGENOUS_TRANSFORMS turns an exogenous
-# variable's levels into the series that is lagged and regressed on. Each
-# transform's first value is missing (it needs the previous level), which
-# build_arimax_window() relies on when it drops the first sessions.
+# variable's levels into the series that is lagged and regressed on. Only a
+# transform's first value can be missing for lack of an earlier level (a
+# difference needs the previous one), and build_arimax_window() drops the
+# first sessions of every window anyway, so all transforms are fit on the
+# same rows for a given lag. The log of a level that is not positive is
+# missing, not -inf.
 EXOGENOUS_TRANSFORM_FUNCTIONS: dict[str, Callable[[pd.Series], pd.Series]] = {
     "log_return": lambda levels: np.log(levels).diff(),
+    "log_level": lambda levels: np.log(levels.where(levels > 0)),
+    "difference": lambda levels: levels.diff(),
 }
 
 
@@ -56,14 +64,15 @@ def transform_exogenous(levels: pd.Series, transform: str) -> pd.Series:
         values that depend on them missing too.
 
     transform : str
-        A key of EXOGENOUS_TRANSFORM_FUNCTIONS, such as "log_return"
-        (log(x_t) - log(x_{t-1})).
+        A key of EXOGENOUS_TRANSFORM_FUNCTIONS: "log_return"
+        (log(x_t) - log(x_{t-1})), "log_level" (log(x_t), missing where
+        x_t is not positive), or "difference" (x_t - x_{t-1}).
 
     Returns
     -------
     pd.Series
-        The transformed series on the same index; its first value is
-        missing.
+        The transformed series on the same index; for log_return and
+        difference, its first value is missing.
 
     Raises
     ------
@@ -124,10 +133,11 @@ def build_arimax_window(
     missing from exogenous_levels become missing values), transformed
     (transform_exogenous()), and shifted by the variable's lag in sessions.
     The first 1 + max(lag) sessions of the window have no regressor built
-    only from data inside the window, so the model is fit on the window's
-    last len(prices) - 1 - max(lag) log returns: with lag 1, one return
-    fewer than the ARIMA model on the same window. Every candidate order is
-    fit on the same rows, so their BICs are comparable.
+    only from data inside the window (whatever the transform), so the model
+    is fit on the window's last len(prices) - 1 - max(lag) log returns: with
+    lag 1, one return fewer than the ARIMA model on the same window, with
+    lag 2, two fewer. Every candidate order is fit on the same rows, so
+    their BICs are comparable.
 
     Parameters
     ----------
@@ -147,9 +157,10 @@ def build_arimax_window(
     -------
     ArimaxWindow or None
         The window, or None if a variable's regressor for the session being
-        forecast is missing (its level is missing on the window's last
-        session, or, for a log return, on the session before it), so there
-        is no ARIMAX forecast for that row.
+        forecast is missing (its level is missing on the window's session
+        lag sessions before the forecast day, or, for a log return or a
+        difference, on the session before that), so there is no ARIMAX
+        forecast for that row.
 
     Raises
     ------

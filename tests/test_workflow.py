@@ -48,6 +48,8 @@ RF_DATA = {
     "risk_free_rate": ANNUAL_RF,
     "daily_risk_free_rate": DAILY_RF,
     "risk_free_rate_date": "2026-10-08 00:00:00",
+    "source": "massive",
+    "series": "yield_3_month",
 }
 # Deliberately different from the production settings, so the tests show
 # that the array lengths and the seed come from the settings.
@@ -449,6 +451,8 @@ def test_metadata_yaml_round_trip_keeps_dates_as_strings(result, tmp_path):
     loaded = yaml.safe_load(yml_path.read_text())
     assert isinstance(loaded["date_updated"]["date_to"], str)
     assert isinstance(loaded["risk_free_rate"]["risk_free_rate_date"], str)
+    assert loaded["risk_free_rate"]["source"] == "massive"
+    assert loaded["risk_free_rate"]["series"] == "yield_3_month"
     assert loaded["optimum_portfolio"]["risk"] == pytest.approx(result.max_sharpe_risk)
     # Both weight maps load as plain floats keyed by ticker, not numpy tags.
     for section in ("optimum_portfolio", "min_var_portfolio"):

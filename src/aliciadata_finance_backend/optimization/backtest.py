@@ -10,7 +10,7 @@ every R sessions:
   and there is no rebalance at t.
 - At the close of each rebalance date, the max Sharpe ratio weights are
   estimated from the T daily returns ending on that date (T + 1 closes), with
-  the last DTB3 rate published on an earlier date. PortfolioProblem receives
+  the last 3-month Treasury yield dated earlier. PortfolioProblem receives
   only that slice of prices, so nothing after the rebalance date can reach
   the estimates or the weights.
 - Each portfolio moves to its target weights and is held for R sessions, with
@@ -65,6 +65,7 @@ import numpy as np
 import pandas as pd
 import yaml
 from aliciadata_finance_backend.optimization.portfolio import (
+    RISK_FREE_SERIES,
     OptimizationError,
     max_sharpe_weights,
     risk_free_rate_before,
@@ -103,7 +104,10 @@ ASSUMPTIONS = {
         "to be included"
     ),
     "returns": "simple daily returns",
-    "risk_free_rate": "the last DTB3 rate dated before each rebalance",
+    "risk_free_rate": (
+        f"the last {RISK_FREE_SERIES} (3-month U.S. Treasury yield, from "
+        "Massive.com) dated before each rebalance"
+    ),
     "drift": "weights drift with returns between rebalances",
     "fallback": (
         "if an optimization fails, rebalance to the previous target weights, or to "
@@ -193,7 +197,7 @@ class RebalanceRecord:
         First and last session of the holding period that follows.
 
     annual_risk_free_rate : float
-        DTB3 rate used, annualized, in percent.
+        3-month Treasury yield used, annualized, in percent.
 
     risk_free_rate_date : pd.Timestamp
         Observation date of that rate.
@@ -472,7 +476,8 @@ def run_portfolio_backtest(
         evaluation_days sessions, as returned by data.prices.last_n_sessions().
 
     tb3m_df : pd.DataFrame
-        FRED DTB3 history: a DatetimeIndex and a "DTB3" column holding the
+        Treasury yields (TickerDownloadManager.get_treasury_yields()): a
+        DatetimeIndex and a portfolio.RISK_FREE_SERIES column holding the
         annualized rate in percent.
 
     training_window_returns, evaluation_days, rebalance_interval : int
@@ -498,7 +503,7 @@ def run_portfolio_backtest(
     ------
     ValueError
         If evaluation_days is below 2, rebalance_interval does not divide
-        evaluation_days, a price is missing, or no DTB3 rate precedes a
+        evaluation_days, a price is missing, or no 3-month yield precedes a
         rebalance date.
 
     InvariantError
@@ -746,6 +751,8 @@ def build_final_optimization(
         "risk_free_rate": {
             "risk_free_rate": risk_free_rate_data["risk_free_rate"],
             "risk_free_rate_date": risk_free_rate_data["risk_free_rate_date"][:10],
+            "source": risk_free_rate_data["source"],
+            "series": risk_free_rate_data["series"],
         },
         "annualized_return": optimization.max_sharpe_return,
         "risk": optimization.max_sharpe_risk,
@@ -1002,6 +1009,8 @@ def verify_final_optimization(
     if not (
         _same(rate["risk_free_rate"], live_rate["risk_free_rate"])
         and rate["risk_free_rate_date"] == live_rate["risk_free_rate_date"][:10]
+        and rate.get("source") == live_rate.get("source")
+        and rate.get("series") == live_rate.get("series")
     ):
         _fail("final_optimization has a different risk-free rate from the optimization.")
 

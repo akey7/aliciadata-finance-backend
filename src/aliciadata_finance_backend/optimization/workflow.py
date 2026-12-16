@@ -22,7 +22,7 @@ for everything:
 
 Conventions:
 - Returns are simple daily returns in percent; the optimizers work in daily
-  units with the daily risk-free rate (annual T-bill rate / 252).
+  units with the daily risk-free rate (annual 3-month Treasury yield / 252).
 - Constraints: long-only, weights sum to 1, each weight capped at
   weight_cap_multiple / (number of assets), set in
   config/modeling_and_optimization.yml.

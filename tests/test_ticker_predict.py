@@ -394,7 +394,13 @@ def test_unreadable_cache_is_retrained(tmp_path):
 # changed_forecast_settings(), and their use in load_or_train_forecasts()
 
 SPX = ExogenousVariable(symbol="I:SPX", source="massive", transform="log_return", lag=1)
-NDX = ExogenousVariable(symbol="I:NDX", source="massive", transform="log_return", lag=1)
+NDX = ExogenousVariable(
+    symbol="I:NDX",
+    source="massive",
+    transform="log_return",
+    lag=1,
+    model_key="arimax_ndx",
+)
 
 
 def cache_paths(tmp_path) -> tuple[str, str]:
@@ -413,11 +419,32 @@ def test_forecast_cache_settings_records_window_orders_and_exogenous():
         "arimax": {
             **orders,
             "exogenous_variables": [
-                {"symbol": "I:SPX", "source": "massive", "transform": "log_return", "lag": 1}
+                {
+                    "symbol": "I:SPX",
+                    "source": "massive",
+                    "transform": "log_return",
+                    "lag": 1,
+                    "model_key": "arimax",
+                }
             ],
         },
     }
     assert ticker_predict.forecast_cache_settings(250)["arimax"] is None
+
+
+def test_forecast_cache_settings_change_with_a_model_key_alone():
+    # Renaming a model renames its columns, so the cache must be retrained.
+    renamed = ExogenousVariable(
+        symbol="I:SPX",
+        source="massive",
+        transform="log_return",
+        lag=1,
+        model_key="arimax_spx",
+    )
+    assert ticker_predict.changed_forecast_settings(
+        ticker_predict.forecast_cache_settings(250, (renamed,)),
+        ticker_predict.forecast_cache_settings(250, (SPX,)),
+    ) == ["arimax"]
 
 
 def test_forecast_cache_settings_survive_a_yaml_round_trip():
@@ -1026,3 +1053,132 @@ def test_cache_without_arimax_is_retrained(tmp_path):
     )
     assert retrained is True
     assert "AAA_arimax" in read_forecasts(path).columns
+
+
+# One ARIMAX model per exogenous variable: T_<model_key> columns
+
+VIX = ExogenousVariable(
+    symbol="I:VIX",
+    source="massive",
+    transform="log_level",
+    lag=1,
+    model_key="arimax_vix",
+)
+
+
+class TwoArimaxWalkForward(ArimaWalkForward):
+    def __init__(self, n_workers: int | None = None):
+        super().__init__(
+            training_window_returns=SHORT_WINDOW_RETURNS,
+            n_workers=n_workers,
+            exogenous_variables=(SPX, VIX),
+        )
+
+
+def spx_and_vix_levels(prices: pd.DataFrame) -> pd.DataFrame:
+    """The S&P 500 levels of spx_levels() and a positive VIX-like level."""
+    levels = spx_levels(prices)
+    rng = np.random.default_rng(2)
+    levels["I:VIX"] = 18.0 + rng.uniform(-3.0, 3.0, len(prices))
+    return levels
+
+
+def test_each_arimax_model_gets_its_own_columns_in_configured_order():
+    prices = nyse_prices("2026-04-02")
+    forecasts = TwoArimaxWalkForward().train_arima_models(
+        prices, spx_and_vix_levels(prices)
+    )
+    assert list(forecasts.columns) == [
+        "AAA_arima", "AAA_arima_p", "AAA_arima_d", "AAA_arima_q",
+        "AAA_arimax", "AAA_arimax_p", "AAA_arimax_d", "AAA_arimax_q",
+        "AAA_arimax_vix", "AAA_arimax_vix_p", "AAA_arimax_vix_d", "AAA_arimax_vix_q",
+        "AAA_naive", "AAA",
+        "BBB_arima", "BBB_arima_p", "BBB_arima_d", "BBB_arima_q",
+        "BBB_arimax", "BBB_arimax_p", "BBB_arimax_d", "BBB_arimax_q",
+        "BBB_arimax_vix", "BBB_arimax_vix_p", "BBB_arimax_vix_d", "BBB_arimax_vix_q",
+        "BBB_naive", "BBB",
+    ]
+    for ticker in ("AAA", "BBB"):
+        for key in ("arimax", "arimax_vix"):
+            np.testing.assert_allclose(
+                forecasts[f"{ticker}_{key}"],
+                STUB_ARIMAX_UPLIFT * forecasts[f"{ticker}_naive"],
+            )
+            assert pd.api.types.is_integer_dtype(forecasts[f"{ticker}_{key}_p"])
+
+
+def test_each_arimax_model_regresses_on_its_own_variable_only():
+    prices = nyse_prices("2026-04-02")
+    levels = spx_and_vix_levels(prices)
+    TwoArimaxWalkForward().train_arima_models(prices, levels)
+    n_windows = 2 * (40 - SHORT_WINDOW_RETURNS)
+    windows = StubArimaxModels.fitted
+    assert len(windows) == 2 * n_windows  # Two models, every window.
+    by_columns = {}
+    for window in windows:
+        by_columns.setdefault(tuple(window.regressors.columns), []).append(window)
+    assert sorted(by_columns) == [("I:SPX",), ("I:VIX",)]
+    assert all(len(w) == n_windows for w in by_columns.values())
+    # The VIX model's regressor is the previous session's log level.
+    for window in by_columns[("I:VIX",)]:
+        last = window.prices.index[-1]
+        assert window.forecast_regressors["I:VIX"] == pytest.approx(
+            np.log(levels.loc[last, "I:VIX"])
+        )
+
+
+def test_a_missing_value_of_one_variable_leaves_only_its_model_empty():
+    prices = nyse_prices("2026-04-02")
+    levels = spx_and_vix_levels(prices)
+    levels.loc[GAP, "I:VIX"] = np.nan
+    forecasts = TwoArimaxWalkForward().train_arima_models(prices, levels)
+    # A log level needs only that session's value: only the forecast made at
+    # the close of GAP (for AFTER_GAP) has no VIX regressor.
+    for ticker in ("AAA", "BBB"):
+        assert pd.isna(forecasts.loc[AFTER_GAP, f"{ticker}_arimax_vix"])
+        assert pd.isna(forecasts.loc[AFTER_GAP, f"{ticker}_arimax_vix_q"])
+        assert np.isfinite(forecasts.loc[AFTER_GAP, f"{ticker}_arimax"])
+        assert np.isfinite(forecasts.loc[AFTER_GAP, f"{ticker}_arima"])
+        others = forecasts.drop(index=[AFTER_GAP])
+        assert others[f"{ticker}_arimax_vix"].notna().all()
+
+
+def test_every_model_is_fit_in_one_pool(recorded_workers):
+    prices = nyse_prices("2026-04-02")
+    TwoArimaxWalkForward(n_workers=3).train_arima_models(
+        prices, spx_and_vix_levels(prices)
+    )
+    assert recorded_workers == [3]
+
+
+def test_cache_without_one_arimax_model_does_not_match():
+    prices = nyse_prices("2026-04-02")
+    spx_only = ArimaxWalkForward().train_arima_models(prices, spx_levels(prices))
+    suffixes = (ticker_predict.ARIMA_SUFFIX, "arimax", "arimax_vix")
+    assert not ticker_predict.cached_forecasts_match(
+        spx_only, prices, SHORT_WINDOW_RETURNS, suffixes
+    )
+    both = TwoArimaxWalkForward().train_arima_models(
+        prices, spx_and_vix_levels(prices)
+    )
+    assert ticker_predict.cached_forecasts_match(
+        both, prices, SHORT_WINDOW_RETURNS, suffixes
+    )
+
+
+def test_model_columns_keep_the_exact_suffix_rules(tmp_path):
+    prices = nyse_prices("2026-04-02")
+    path = str(tmp_path / "all_forecasts.csv")
+    TwoArimaxWalkForward().train_arima_models(
+        prices, spx_and_vix_levels(prices)
+    ).to_csv(path)
+    columns = list(read_forecasts(path).columns)
+    assert [c for c in columns if c.endswith("_arimax")] == ["AAA_arimax", "BBB_arimax"]
+    assert [c for c in columns if c.endswith("_arimax_p")] == [
+        "AAA_arimax_p",
+        "BBB_arimax_p",
+    ]
+    assert [c for c in columns if c.endswith("_arimax_vix")] == [
+        "AAA_arimax_vix",
+        "BBB_arimax_vix",
+    ]

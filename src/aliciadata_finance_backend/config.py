@@ -25,14 +25,19 @@ File layout:
       evaluation_window_length: <int>    # backtest days scored
       rebalance_interval_sessions: <int> # trading sessions between rebalances
     exogenous_variables:                 # a list of one or more of:
-      - symbol: <str>                    # e.g. I:SPX
+      - symbol: <str>                    # e.g. I:SPX, or yield_3_month
         source: <str>                    # where it is downloaded from
         transform: <str>                 # how its values become a regressor
         lag: <int>                       # trading sessions it is lagged by
+        model_key: <str>                 # e.g. arimax, arimax_vix, arimax_yield3m
 
-The exogenous variables are the regressors of the ARIMAX forecasts. They are
-downloaded and cached apart from the tickers being modeled (input/exogenous/),
-and only their values up to the session before each forecast date are used.
+Each exogenous variable is the one regressor of its own ARIMAX model, so
+there is one ARIMAX model per variable, each named by its model_key (the
+suffix of its forecast columns in all_forecasts.csv and its key in
+all_forecasts_metadata.yml). Index values are downloaded and cached apart
+from the tickers being modeled (input/exogenous/); Treasury yields come from
+the same cache as the risk-free rate. Only values from lag sessions before
+each forecast date are used.
 
 The backtest scores its own number of days
 (portfolio_backtest.evaluation_window_length), independent of the forecasts'
@@ -44,6 +49,7 @@ The current values are in the file itself.
 
 import math
 import os
+import re
 from dataclasses import dataclass
 import yaml
 
@@ -60,16 +66,48 @@ MIN_BACKTEST_TRAINING_RETURNS = 30
 MIN_BACKTEST_EVALUATION_DAYS = 2
 
 EXOGENOUS_SECTION = "exogenous_variables"
-# Where an exogenous variable can be downloaded from: Massive.com's daily
-# aggregates, like the tickers (indices use symbols such as I:SPX).
-EXOGENOUS_SOURCES = ("massive",)
-# How an exogenous variable's daily values become a regressor: log_return is
-# log(v_t) - log(v_{t-1}), for price-like series such as an index.
-EXOGENOUS_TRANSFORMS = ("log_return",)
+# Where an exogenous variable can be downloaded from: massive is Massive.com's
+# daily aggregates, like the tickers (indices use symbols such as I:SPX);
+# massive_treasury_yields is Massive.com's daily Treasury yields
+# (/fed/v1/treasury-yields), the risk-free rate's source, whose symbols are
+# the series in TREASURY_YIELD_SERIES.
+EXOGENOUS_SOURCE_AGGREGATES = "massive"
+EXOGENOUS_SOURCE_TREASURY_YIELDS = "massive_treasury_yields"
+EXOGENOUS_SOURCES = (EXOGENOUS_SOURCE_AGGREGATES, EXOGENOUS_SOURCE_TREASURY_YIELDS)
+# The Treasury yield series Massive.com gives, one per maturity, in percent
+# per year. TickerDownloadManager.get_treasury_yields() downloads all of them.
+TREASURY_YIELD_SERIES = (
+    "yield_1_month",
+    "yield_3_month",
+    "yield_6_month",
+    "yield_1_year",
+    "yield_2_year",
+    "yield_3_year",
+    "yield_5_year",
+    "yield_7_year",
+    "yield_10_year",
+    "yield_20_year",
+    "yield_30_year",
+)
+# How an exogenous variable's daily values become a regressor:
+# - log_return: log(v_t) - log(v_{t-1}), for price-like series such as an index;
+# - log_level: log(v_t), for a positive level that does not trend, such as
+#   the VIX index;
+# - difference: v_t - v_{t-1}, for a rate in percent, such as a Treasury
+#   yield (in percentage points).
+EXOGENOUS_TRANSFORMS = ("log_return", "log_level", "difference")
 # Lags supported, in trading sessions. A lag of 1 regresses the forecast for
 # session t + 1 on the variable's value at the close of t, already known when
-# the forecast is made; a lag of 0 would be look-ahead.
-EXOGENOUS_LAGS = (1,)
+# the forecast is made; a lag of 0 would be look-ahead. A lag of 2 uses the
+# value at the close of t - 1, for a series published the day after its date
+# (such as the Treasury yields), so the live forecast does not depend on a
+# value that may not be published yet.
+EXOGENOUS_LAGS = (1, 2)
+# A model key: "arimax", optionally followed by words of lowercase letters
+# and digits, each starting with a letter and at least two characters long
+# (e.g. arimax_vix), so f"{ticker}_{model_key}" never ends like an order
+# column (_p, _d, _q) or another model's suffix.
+MODEL_KEY_PATTERN = re.compile(r"arimax(_[a-z][a-z0-9]+)*")
 
 
 class ConfigError(ValueError):
@@ -286,14 +324,16 @@ def _require_choice(name: str, value: object, choices: tuple, section: str) -> N
 @dataclass(frozen=True)
 class ExogenousVariable:
     """
-    One exogenous variable: a regressor of the ARIMAX forecasts. Validated on
-    construction.
+    One exogenous variable, the one regressor of its own ARIMAX model.
+    Validated on construction.
 
     Attributes
     ----------
     symbol : str
         Its symbol at the source, e.g. "I:SPX" (the S&P 500 index on
-        Massive.com). Kept apart from the tickers being modeled.
+        Massive.com), or, for Treasury yields, the series, e.g.
+        "yield_3_month" (one of TREASURY_YIELD_SERIES). Kept apart from the
+        tickers being modeled.
 
     source : str
         Where it is downloaded from, one of EXOGENOUS_SOURCES.
@@ -306,12 +346,20 @@ class ExogenousVariable:
         Trading sessions it is lagged by, one of EXOGENOUS_LAGS: the forecast
         for a session uses the variable's value from this many sessions
         before it, never the same session's.
+
+    model_key : str, optional
+        The key of its ARIMAX model, matching MODEL_KEY_PATTERN: the suffix
+        of the model's forecast columns (f"{ticker}_{model_key}") in
+        all_forecasts.csv and its key in all_forecasts_metadata.yml.
+        Defaults to "arimax", the key of the S&P 500 model since contract
+        v54; the configuration file always gives it.
     """
 
     symbol: str
     source: str
     transform: str
     lag: int
+    model_key: str = "arimax"
 
     def __post_init__(self) -> None:
         if not isinstance(self.symbol, str) or not self.symbol.strip():
@@ -324,6 +372,17 @@ class ExogenousVariable:
         _require_choice("transform", self.transform, EXOGENOUS_TRANSFORMS, section)
         _require_int("lag", self.lag, 1, section)
         _require_choice("lag", self.lag, EXOGENOUS_LAGS, section)
+        if self.source == EXOGENOUS_SOURCE_TREASURY_YIELDS:
+            _require_choice("symbol", self.symbol, TREASURY_YIELD_SERIES, section)
+        if not isinstance(self.model_key, str) or not MODEL_KEY_PATTERN.fullmatch(
+            self.model_key
+        ):
+            raise ConfigError(
+                f"{section}.model_key must be 'arimax', optionally followed by "
+                "words of lowercase letters and digits, each starting with a "
+                "letter, at least two characters long, and joined by "
+                f"underscores (e.g. arimax_vix), got {self.model_key!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -331,7 +390,7 @@ class ModelingConfig:
     """
     The whole configuration file: one field per section. Each section
     validates itself on construction; exogenous_variables must name each
-    symbol once.
+    symbol once and each model_key once.
     """
 
     time_series_models: TimeSeriesConfig
@@ -347,6 +406,13 @@ class ModelingConfig:
         if duplicates:
             raise ConfigError(
                 f"{EXOGENOUS_SECTION} lists {', '.join(duplicates)} more than once."
+            )
+        keys = [variable.model_key for variable in self.exogenous_variables]
+        duplicate_keys = sorted({k for k in keys if keys.count(k) > 1})
+        if duplicate_keys:
+            raise ConfigError(
+                f"{EXOGENOUS_SECTION} uses the model_key "
+                f"{', '.join(duplicate_keys)} more than once."
             )
 
     @property
@@ -406,7 +472,7 @@ def parse_config(raw: object) -> ModelingConfig:
         _check_keys(
             f"{EXOGENOUS_SECTION}[{i}]",
             entry,
-            {"symbol", "source", "transform", "lag"},
+            {"symbol", "source", "transform", "lag", "model_key"},
         )
         for i, entry in enumerate(exogenous)
     ]
@@ -458,6 +524,7 @@ def parse_config(raw: object) -> ModelingConfig:
                 source=entry["source"],
                 transform=entry["transform"],
                 lag=entry["lag"],
+                model_key=entry["model_key"],
             )
             for entry in exogenous_entries
         ),

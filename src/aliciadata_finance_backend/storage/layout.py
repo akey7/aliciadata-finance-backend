@@ -40,6 +40,9 @@ OPTIMIZATION_METADATA_FILENAME = "optimization_metadata.yml"
 OPTIMIZATION_PLOT_DATA_FILENAME = "portfolio_optimization_plot_data.h5"
 ALL_FORECASTS_FILENAME = "all_forecasts.csv"
 ALL_FORECASTS_METADATA_FILENAME = "all_forecasts_metadata.yml"
+# In the time series date folder: each model's skill against naive, one row
+# per ticker and model.
+FORECAST_SKILL_FILENAME = "forecast_skill.csv"
 # Local only, never uploaded: the settings all_forecasts.csv was trained with.
 ALL_FORECASTS_SETTINGS_FILENAME = "all_forecasts_settings.yml"
 PORTFOLIO_BACKTEST_DAILY_FILENAME = "portfolio_backtest_daily.csv"
@@ -50,7 +53,7 @@ TICKER_NAMES_FILENAME = "ticker_names.yml"
 # The version of docs/INTERFACE_CONTRACT.md that the uploaded files follow,
 # written to every metadata file as contract_version. A test checks that it
 # equals the version in that file, so bump both together.
-CONTRACT_VERSION = 56
+CONTRACT_VERSION = 58
 
 BACKFILL = "backfill"
 

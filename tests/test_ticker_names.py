@@ -9,6 +9,7 @@ tmp_path. Never touches the network or the real input/ and output/ folders.
 import pytest
 import yaml
 
+from aliciadata_finance_backend.config import TREASURY_YIELD_SERIES
 from aliciadata_finance_backend.data.ticker_names import (
     TYPE_DESCRIPTIONS,
     UNKNOWN_KIND,
@@ -17,6 +18,7 @@ from aliciadata_finance_backend.data.ticker_names import (
     format_ticker_name,
     missing_names,
     ticker_names_yaml,
+    treasury_yield_name,
     unknown_kinds,
     verify_ticker_names_file,
     write_ticker_names,
@@ -142,8 +144,46 @@ def test_build_rejects_an_unexpected_symbol():
 
 
 def test_build_rejects_a_symbol_that_is_both_a_ticker_and_exogenous():
-    with pytest.raises(ValueError, match=r"\['VOO'\] are both"):
+    with pytest.raises(ValueError, match=r"\['VOO'\] are listed more than once"):
         build_ticker_names(DETAILS, TICKERS, ("VOO",))
+
+
+# Treasury yields: named from the series, with no ticker details
+
+
+@pytest.mark.parametrize(
+    "series, name",
+    [
+        ("yield_3_month", "3-Month U.S. Treasury Yield (constant maturity)"),
+        ("yield_1_month", "1-Month U.S. Treasury Yield (constant maturity)"),
+        ("yield_10_year", "10-Year U.S. Treasury Yield (constant maturity)"),
+    ],
+)
+def test_treasury_yield_name(series, name):
+    assert treasury_yield_name(series) == name
+
+
+@pytest.mark.parametrize("series", ["yield_3_months", "DTB3", "I:SPX", "yield_x_month"])
+def test_treasury_yield_name_rejects_other_symbols(series):
+    with pytest.raises(ValueError, match="Not a Treasury yield series"):
+        treasury_yield_name(series)
+
+
+def test_every_treasury_yield_series_can_be_named():
+    for series in TREASURY_YIELD_SERIES:
+        assert treasury_yield_name(series).endswith("(constant maturity)")
+
+
+def test_build_names_treasury_yields_without_details():
+    names = build_ticker_names(DETAILS, TICKERS, EXOGENOUS, ("yield_3_month",))
+    assert names["yield_3_month"] == "3-Month U.S. Treasury Yield (constant maturity)"
+    assert names["I:SPX"] == "Standard & Poor's 500 (indices)"
+    assert set(names) == {"VOO", "NVDA", "I:SPX", "yield_3_month"}
+
+
+def test_build_rejects_a_treasury_yield_listed_twice():
+    with pytest.raises(ValueError, match="listed more than once"):
+        build_ticker_names(DETAILS, TICKERS, EXOGENOUS, ("I:SPX",))
 
 
 @pytest.mark.parametrize("name", ["", "   ", None])

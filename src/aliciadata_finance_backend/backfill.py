@@ -10,10 +10,11 @@ How it avoids repeated downloads and look-ahead:
 1. prepare_backfill() downloads prices once, long enough for the oldest
    date, and checks before any run that every ticker has every session and
    close that the runs need (check_backfill_prices()), so a gap fails the
-   backfill early instead of one day at a time. It downloads the exogenous
-   variables over the same range, once, fills the risk-free rate cache
-   back to before the oldest date's first rebalance, and downloads the
-   tickers' names and types once. The caches in input/
+   backfill early instead of one day at a time. It fills the treasury yield
+   cache (the risk-free rate, and any Treasury yield exogenous variable)
+   back to before the oldest date's first need, downloads the other
+   exogenous variables over the same range as the prices, once, and
+   downloads the tickers' names and types once. The caches in input/
    are named by the day the backfill started; every run reads
    them with that day pinned (pipeline.run_pipeline(cache_date=...)), even
    after midnight, so nothing is downloaded again.
@@ -39,17 +40,18 @@ from dataclasses import dataclass
 from typing import Callable
 import pandas as pd
 from aliciadata_finance_backend.config import (
+    ExogenousVariable,
     PortfolioBacktestConfig,
     TimeSeriesConfig,
 )
 from aliciadata_finance_backend.data.prices import pivot_close_wide, sessions_through
 from aliciadata_finance_backend.memory_usage import BYTES_PER_MIB, PeakMemory
 from aliciadata_finance_backend.pipeline import (
-    first_rebalance_date,
     load_exogenous,
     load_ticker_names,
     price_download_sessions,
     required_sessions,
+    treasury_yields_first_date,
 )
 from aliciadata_finance_backend.storage.layout import (
     ALL_FORECASTS_FILENAME,
@@ -187,7 +189,7 @@ def prepare_backfill(
     refresh_data: bool,
     sessions_getter: Callable[[pd.Timestamp, int], pd.DatetimeIndex],
     risk_free_history_getter: Callable[..., pd.DataFrame],
-    exogenous_symbols: tuple[str, ...],
+    exogenous_variables: tuple[ExogenousVariable, ...],
 ) -> list[pd.Timestamp]:
     """
     Get everything the backfill's runs read into the caches, once, and
@@ -197,11 +199,14 @@ def prepare_backfill(
        today's cached download if it is long enough). A cached download that
        is too short is downloaded again once.
     2. check_backfill_prices() on them.
-    3. The exogenous variables over the same range (pipeline.load_exogenous(),
-       which prints any missing sessions and fails if a variable has none of
-       them), cached apart from the prices.
-    4. The risk-free rate history, back to before the oldest date's first
-       rebalance, the earliest optimization date of the whole backfill.
+    3. The treasury yields (the risk-free rates, and any Treasury yield
+       exogenous variable), back to before the oldest date's earliest need
+       (pipeline.treasury_yields_first_date()), the earliest of the whole
+       backfill.
+    4. The exogenous variables over the same range as the prices
+       (pipeline.load_exogenous(), which prints any missing sessions and
+       fails if a variable has none of them), cached apart from the prices,
+       Treasury yields taken from step 3.
     5. The names of the tickers and the exogenous variables
        (pipeline.load_ticker_names(), which warns about any it cannot
        name fully). They are today's, so every backfilled date gets the same
@@ -219,21 +224,24 @@ def prepare_backfill(
         The settings every run will use.
 
     tdm : TickerDownloadManager
-        Downloads and caches the prices and the ticker details.
+        Downloads and caches the prices, the exogenous variables, the
+        ticker details, and the treasury yields.
 
     dm : DateManager
-        Passed to risk_free_history_getter for its cache.
+        Names the day the caches were written, in the printed summary.
 
     refresh_data : bool
-        If True, download prices (and the exogenous variables and ticker
-        details) even if today's download is cached.
+        If True, download prices (and the exogenous variables, ticker
+        details, and treasury yields) even if today's download is cached.
 
     sessions_getter, risk_free_history_getter : callables
         data.date_manager.nyse_sessions_ending() and
-        optimization.portfolio.get_risk_free_rate_history(), or test doubles.
+        pipeline.load_risk_free_history(), or test doubles;
+        risk_free_history_getter is called as
+        risk_free_history_getter(tdm, first_date, refresh_data=...).
 
-    exogenous_symbols : tuple[str, ...]
-        The exogenous variables' symbols (ModelingConfig.exogenous_symbols).
+    exogenous_variables : tuple[ExogenousVariable, ...]
+        The exogenous variables (ModelingConfig.exogenous_variables).
 
     Returns
     -------
@@ -262,22 +270,27 @@ def prepare_backfill(
     check_backfill_prices(
         wide_df, n_sessions, sessions_getter(wide_df.index.max(), n_sessions)
     )
+    dates = backfill_dates(wide_df.index, past_days)
+    oldest_prices = sessions_through(wide_df, dates[0])
+    yields_df = risk_free_history_getter(
+        tdm,
+        treasury_yields_first_date(oldest_prices, ts_config, bt_config),
+        refresh_data=refresh_data,
+    )
     # The exogenous variables over the same range, once, checked against the
     # sessions any date's forecasts use: the oldest date's ARIMA input plus
     # one session per later date.
     forecast_sessions = ts_config.arima_window_sessions + past_days - 1
     load_exogenous(
         tdm,
-        exogenous_symbols,
+        exogenous_variables,
         days_in_past=n_download,
         refresh_data=refresh_data,
         as_of_date=None,
         sessions=wide_df.sort_index().index[-forecast_sessions:],
+        treasury_yields=yields_df,
     )
-    dates = backfill_dates(wide_df.index, past_days)
-    oldest_prices = sessions_through(wide_df, dates[0])
-    risk_free_history_getter(dm, first_rebalance_date(oldest_prices, bt_config))
-    load_ticker_names(tdm, exogenous_symbols, refresh_data=refresh_data)
+    load_ticker_names(tdm, exogenous_variables, refresh_data=refresh_data)
     print(
         f"Backfilling {len(dates)} date(s), {dates[0]:%Y-%m-%d} to "
         f"{dates[-1]:%Y-%m-%d}, from prices, exogenous variables, "
