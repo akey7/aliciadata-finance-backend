@@ -45,7 +45,7 @@ requires-dist = [
     { name = "botocore", specifier = "~=1.44.3" },
     { name = "exchange-calendars", specifier = "~=4.13.3" },
     { name = "h5py", specifier = "~=3.16.0" },
-    { name = "massive", specifier = ">=2.12,<2.15" },
+    { name = "massive", specifier = ">=2.12,<2.16" },
     { name = "numpy", specifier = "~=2.5.4" },
     { name = "pandas", specifier = "~=3.1.1" },
     { name = "python-dotenv", specifier = "~=1.2.4" },
@@ -272,16 +272,16 @@ wheels = [
 
 [[package]]
 name = "massive"
-version = "2.14.0"
+version = "2.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
     { name = "urllib3" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ed/a6/4f24ea7a721d3e754533b822b91d3e1c9508631e314a1e471c397dccc9fe/massive-2.14.0.tar.gz", hash = "sha256:cf2ecb967f52ea1e4ea861d7d094d93cc29911121d21af62e4da9422f890773e", size = 57990, upload-time = "2026-12-09T17:46:20.073Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e3/02/ffcd04770ce39bdb53d552dc761ba5efa8d58cf9aa7abaa590f54d6ea283/massive-2.15.0.tar.gz", hash = "sha256:0f42de379f7623d2718d85cea9a29a64e26127dd1de5a5a16e1fab1fe789dac2", size = 59683, upload-time = "2026-12-17T16:18:01.039Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5b/59/55c7af536223abbc0052f2b69e6ecab73cc5e277145a3bd15e768192b324/massive-2.14.0-py3-none-any.whl", hash = "sha256:0c94026a7e47d3bb241c36ab3cd4f24786ead38e23eb1b04bacf6c96b06e10dd", size = 76293, upload-time = "2026-12-09T17:46:20.916Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/9e/75299c89aa80478ced9833228ba0b6cc374e0d3525f6c514daf8d0bc43f6/massive-2.15.0-py3-none-any.whl", hash = "sha256:d8c75090aafb2d30de4b5a6fe5e8fc8c9246ad25a2d1a2bea3733ace814e8de9", size = 78109, upload-time = "2026-12-17T16:18:02.015Z" },
 ]
 
 [[package]]
