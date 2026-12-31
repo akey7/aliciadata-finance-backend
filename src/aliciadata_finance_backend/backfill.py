@@ -26,12 +26,15 @@ How it avoids repeated downloads and look-ahead:
    force is set. A failed date does not stop the others;
    it is reported in the results. Each result is appended to a CSV log as
    it finishes (see backfill_log_row()), so an interrupted backfill still
-   leaves a table.
+   leaves a table. A failed date's row says what went wrong, where, and with
+   which values (its FailureReport, see failure_report.py), and its full
+   traceback is written to a file next to the log.
 
 Each run is a separate process (the script starts it), because the peak
 memory counters cannot be reset within one process (see memory_usage.py).
 Everything here is pure except prepare_backfill(), which downloads through
-the objects passed to it, and append_backfill_log(), which writes the log.
+the objects passed to it, and append_backfill_log() and
+write_failure_traceback(), which write the log and the tracebacks.
 """
 
 import csv
@@ -45,6 +48,7 @@ from aliciadata_finance_backend.config import (
     TimeSeriesConfig,
 )
 from aliciadata_finance_backend.data.prices import pivot_close_wide, sessions_through
+from aliciadata_finance_backend.failure_report import FailureReport, details_json
 from aliciadata_finance_backend.memory_usage import BYTES_PER_MIB, PeakMemory
 from aliciadata_finance_backend.pipeline import (
     load_exogenous,
@@ -59,6 +63,7 @@ from aliciadata_finance_backend.storage.layout import (
     OUTPUT_ROOT,
     PORTFOLIO_OPTIMIZATION,
     TIME_SERIES,
+    backfill_traceback_path,
     ensure_parent_dir,
     local_output_path,
     object_key,
@@ -70,7 +75,8 @@ STATUS_FAILED = "failed"
 
 # Columns of the backfill log, in order. Memory is in MiB, as printed by a
 # run (see memory_usage.format_peak_memory()), and empty for a skipped date
-# or one whose run reported no memory.
+# or one whose run reported no memory. The last four columns come from a
+# failed run's FailureReport and are empty otherwise; details is JSON.
 BACKFILL_LOG_COLUMNS = (
     "as_of",
     "status",
@@ -80,6 +86,10 @@ BACKFILL_LOG_COLUMNS = (
     "workers",
     "upper_bound_mib",
     "error",
+    "stage",
+    "error_type",
+    "error_location",
+    "details",
 )
 
 
@@ -364,7 +374,11 @@ class DayResult:
         or a run that failed before reporting).
 
     error : str
-        A short description of the failure, empty otherwise.
+        A one-line description of the failure, empty otherwise.
+
+    failure : FailureReport or None
+        The failed run's report, or None if it completed, was skipped, or
+        ended without writing one (for example, killed by the system).
     """
 
     as_of: str
@@ -372,6 +386,7 @@ class DayResult:
     seconds: float
     peak: PeakMemory | None
     error: str = ""
+    failure: FailureReport | None = None
 
 
 def _mib(n_bytes: int) -> str:
@@ -384,6 +399,7 @@ def backfill_log_row(result: DayResult) -> dict[str, str]:
     with memory in MiB to one decimal. Pure function.
     """
     peak = result.peak
+    failure = result.failure
     return {
         "as_of": result.as_of,
         "status": result.status,
@@ -393,6 +409,10 @@ def backfill_log_row(result: DayResult) -> dict[str, str]:
         "workers": str(peak.workers) if peak else "",
         "upper_bound_mib": _mib(peak.upper_bound_bytes) if peak else "",
         "error": result.error,
+        "stage": failure.stage if failure else "",
+        "error_type": failure.error_type if failure else "",
+        "error_location": failure.location if failure else "",
+        "details": details_json(failure) if failure else "",
     }
 
 
@@ -408,6 +428,19 @@ def append_backfill_log(result: DayResult, path: str) -> None:
         if is_new:
             writer.writeheader()
         writer.writerow(backfill_log_row(result))
+
+
+def write_failure_traceback(result: DayResult, log_path: str) -> None:
+    """
+    Write a failed date's full traceback next to the log (see
+    storage.layout.backfill_traceback_path()). Does nothing for a date
+    without a failure report.
+    """
+    if result.failure is None:
+        return
+    path = ensure_parent_dir(backfill_traceback_path(log_path, result.as_of))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(result.failure.traceback)
 
 
 def run_backfill(
@@ -457,6 +490,7 @@ def run_backfill(
             print(f"Running {as_of}...")
             result = run_day(date)
         append_backfill_log(result, log_path)
+        write_failure_traceback(result, log_path)
         results.append(result)
     return results
 
@@ -464,7 +498,8 @@ def run_backfill(
 def format_backfill_summary(results: list[DayResult], log_path: str) -> str:
     """
     Lines summarizing a backfill: the count of each status, the failed
-    dates with their errors, and where the log is. Pure function.
+    dates with their stages, errors, and tracebacks, and where the log is.
+    Pure function.
     """
     counts = {
         status: sum(result.status == status for result in results)
@@ -478,6 +513,12 @@ def format_backfill_summary(results: list[DayResult], log_path: str) -> str:
     failed = [result for result in results if result.status == STATUS_FAILED]
     if failed:
         lines.append("Failed dates:")
-        lines += [f"  {result.as_of}: {result.error}" for result in failed]
+        for result in failed:
+            stage = f" [{result.failure.stage}]" if result.failure else ""
+            lines.append(f"  {result.as_of}{stage}: {result.error}")
+            if result.failure:
+                lines.append(
+                    f"    traceback: {backfill_traceback_path(log_path, result.as_of)}"
+                )
     lines.append(f"Per-date log: {log_path}")
     return "\n".join(lines)

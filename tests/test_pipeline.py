@@ -17,7 +17,10 @@ import yaml
 
 from conftest import SYNTHETIC_TICKERS, make_long_prices
 from aliciadata_finance_backend import pipeline
-from aliciadata_finance_backend.optimization.portfolio import RISK_FREE_SERIES
+from aliciadata_finance_backend.optimization.portfolio import (
+    RISK_FREE_SERIES,
+    OptimizationError,
+)
 from aliciadata_finance_backend.optimization.workflow import InvariantError
 from aliciadata_finance_backend.config import (
     ExogenousVariable,
@@ -44,6 +47,7 @@ from aliciadata_finance_backend.pipeline import (
     utc_timestamp,
     with_provenance,
 )
+from aliciadata_finance_backend.run_progress import RunProgress
 from aliciadata_finance_backend.storage.layout import CONTRACT_VERSION
 from aliciadata_finance_backend.storage.s3_uploader import BUCKET_NAME_ENV
 
@@ -1787,3 +1791,50 @@ def test_load_exogenous_needs_the_treasury_yields_for_a_yield_variable():
     assert tdm.exogenous_calls == []
     assert list(exogenous.columns) == [RISK_FREE_SERIES]
     assert sessions.isin(exogenous.index).all()
+
+
+# Progress: the stages, their times, and the portfolio solves
+
+
+def test_progress_records_every_stage_and_solve(upload_env, deps):
+    _, _, _, kwargs = deps
+    progress = RunProgress()
+    result = run_pipeline(progress=progress, **kwargs)
+    assert list(progress.seconds) == [
+        "setup",
+        "data",
+        "forecasts",
+        "optimization",
+        "backtest",
+        "upload",
+    ]
+    assert progress.forecasts_trained is result.trained_arima is True
+    # The live minimum variance and max Sharpe portfolios, then one per rebalance.
+    rebalances = BT_CONFIG.evaluation_window_length // BT_CONFIG.rebalance_interval_sessions
+    assert len(progress.solve_attempts) == 2 + rebalances
+    assert min(progress.solve_attempts) >= 1
+
+
+def test_progress_of_a_failed_run_names_its_stage(upload_env, deps, monkeypatch):
+    _, _, _, kwargs = deps
+
+    def failing_optimization(*args, **kwargs):
+        raise RuntimeError("optimization failed")
+
+    monkeypatch.setattr(pipeline, "run_portfolio_optimization", failing_optimization)
+    progress = RunProgress()
+    with pytest.raises(RuntimeError, match="optimization failed"):
+        run_pipeline(progress=progress, **kwargs)
+    assert progress.stage == "optimization"
+    assert progress.forecasts_trained is True
+
+
+def test_failed_backtest_solves_are_counted_too(monkeypatch):
+    def failing_solve(problem):
+        raise OptimizationError("not optimal", {"attempts": 4})
+
+    monkeypatch.setattr(pipeline, "solve_max_sharpe", failing_solve)
+    progress = RunProgress()
+    with pytest.raises(OptimizationError):
+        pipeline._recording_optimizer(progress)(object())
+    assert progress.solve_attempts == [4]

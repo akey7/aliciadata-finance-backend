@@ -12,8 +12,9 @@ optimization_metadata.yml share one definition and cannot drift apart:
   max Sharpe ratio, minimum variance, maximum return, and efficient-frontier
   optimizations (see portfolio.py).
 - PortfolioProblem.daily_mean_return() and daily_variance() are the only
-  implementations of w·μ and wᵀΣw. The optimizers' objectives use them, and
-  so does portfolio_stats().
+  implementations of w·μ and wᵀΣw, and daily_covariances() of Σw. The
+  optimizers' objectives and gradients use them, and so does
+  portfolio_stats().
 - PortfolioProblem.portfolio_stats() is the only place that turns weights
   into the annualized return, volatility, and Sharpe ratio that are uploaded.
 - PortfolioProblem.sample_feasible_weights() draws random portfolios from
@@ -305,14 +306,54 @@ class PortfolioProblem:
         np.ndarray
             Weights as fractions, shape (n,), in the order of tickers.
         """
+        return self.max_linear_weights(self.daily_mean_returns)
+
+    def max_linear_weights(self, scores: np.ndarray) -> np.ndarray:
+        """
+        The feasible weights with the highest scores @ weights, in closed
+        form: fill the assets in order of decreasing score, each up to
+        weight_cap, until the weights sum to 1. With the mean returns as
+        scores this is the maximum return portfolio; with an objective's
+        gradient as scores it gives the best first-order improvement any
+        feasible portfolio offers, which portfolio.py uses to prove that a
+        solution is optimal.
+
+        Parameters
+        ----------
+        scores : np.ndarray
+            One finite value per asset, shape (n,), in the order of tickers.
+
+        Returns
+        -------
+        np.ndarray
+            Weights as fractions, shape (n,), in the order of tickers.
+        """
         weights = np.zeros(self.n_assets)
         remaining = 1.0
-        for i in np.argsort(-self.daily_mean_returns, kind="stable"):
+        for i in np.argsort(-np.asarray(scores, dtype=float), kind="stable"):
             weights[i] = min(self.weight_cap, remaining)
             remaining -= weights[i]
             if remaining <= 0:
                 break
         return weights
+
+    def max_linear_gain(self, scores: np.ndarray, weights: np.ndarray) -> float:
+        """
+        How much higher than weights' score (the weighted sum of scores) any
+        feasible portfolio's can be: zero when weights already has the highest
+        (see max_linear_weights()), and never negative.
+
+        Parameters
+        ----------
+        scores, weights : np.ndarray
+            One value per asset, shape (n,), in the order of tickers.
+
+        Returns
+        -------
+        float
+            The gain, in the units of scores.
+        """
+        return max(float(scores @ (self.max_linear_weights(scores) - weights)), 0.0)
 
     def max_constraint_violation(self, weights: np.ndarray) -> float | np.ndarray:
         """
@@ -360,6 +401,14 @@ class PortfolioProblem:
         w = np.asarray(weights, dtype=float)
         variance = np.maximum(np.einsum("...i,ij,...j->...", w, self.daily_cov, w), 0.0)
         return float(variance) if np.ndim(variance) == 0 else variance
+
+    def daily_covariances(self, weights: np.ndarray) -> np.ndarray:
+        """
+        Covariance Σw of each asset's daily return with that of one portfolio
+        (shape (n,)), in percent², shape (n,). Twice this is the gradient of
+        daily_variance().
+        """
+        return self.daily_cov @ np.asarray(weights, dtype=float)
 
     def portfolio_stats(self, weights: np.ndarray) -> PortfolioStats:
         """

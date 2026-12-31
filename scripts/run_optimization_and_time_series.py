@@ -21,13 +21,16 @@ recent sessions, oldest first, each in its own process (this script with
 --as-of), uploading each date as it finishes. Dates already complete are
 skipped unless --force is given; a failed date does not stop the others, and
 the script exits with status 1 if any failed. A table of the dates, their
-run times, and their peak memory is written to output/backfill/ (see
-backfill.py).
+run times, their peak memory, and what went wrong with any that failed is
+written to output/backfill/ (see backfill.py).
 
-After a successful run, the script prints the peak memory of the main
-process and of the largest ARIMA worker (see memory_usage.py), to help size
-the machine it runs on. Peak memory is measured on macOS and Linux only; on
-Windows the script says so instead.
+After a successful run, the script prints the time each stage took, how many
+portfolio solves needed a retry (see run_progress.py), and the peak memory of
+the main process and of the largest ARIMA worker (see memory_usage.py), to
+help size the machine it runs on. Peak memory is measured on macOS and Linux
+only; on Windows the script says so instead. A failed run prints its
+traceback, then a short summary as its last lines (see failure_report.py),
+and exits with status 1.
 """
 
 import argparse
@@ -61,6 +64,14 @@ from aliciadata_finance_backend.data.date_manager import (
 from aliciadata_finance_backend.data.ticker_download_manager import (
     TickerDownloadManager,
 )
+from aliciadata_finance_backend.failure_report import (
+    build_failure_report,
+    describe_exit,
+    format_failure_summary,
+    read_failure_report_json,
+    secret_values,
+    write_failure_report_json,
+)
 from aliciadata_finance_backend.forecasting.ticker_predict import default_worker_count
 from aliciadata_finance_backend.memory_usage import (
     format_peak_memory,
@@ -73,6 +84,11 @@ from aliciadata_finance_backend.pipeline import (
     load_risk_free_history,
     run_pipeline,
     upload_folders,
+)
+from aliciadata_finance_backend.run_progress import (
+    STAGE_FORECASTS,
+    RunProgress,
+    format_run_progress,
 )
 from aliciadata_finance_backend.storage.layout import backfill_log_path
 from aliciadata_finance_backend.storage.s3_uploader import S3Uploader
@@ -183,6 +199,7 @@ def parse_args() -> argparse.Namespace:
     # Set by a backfill for each of its runs; not for use by hand.
     parser.add_argument("--cache-date", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--memory-report", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--failure-report", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.past_days is not None and args.as_of is not None:
         parser.error("--past-days and --as-of cannot be combined.")
@@ -191,32 +208,12 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def run_one(args: argparse.Namespace, config: ModelingConfig) -> None:
+def report_peak_memory(args: argparse.Namespace, workers_ran: int) -> None:
     """
-    Run the pipeline once, for the latest session or --as-of, then print the
-    uploaded keys and the run's peak memory (also written to
-    --memory-report, if given, for a backfill to collect). Where peak memory
-    cannot be measured (Windows), print a note instead and write no report.
+    Print the run's peak memory and, if --memory-report is given, write it
+    there for a backfill to collect. Where peak memory cannot be measured
+    (Windows), print a note instead and write no report.
     """
-    result = run_pipeline(
-        upload=not args.no_upload,
-        retrain_arima=args.retrain_arima,
-        refresh_data=args.refresh_data,
-        arima_workers=args.workers,
-        ts_config=config.time_series_models,
-        po_config=config.portfolio_optimization,
-        bt_config=config.portfolio_backtest,
-        exogenous_variables=config.exogenous_variables,
-        as_of_date=args.as_of,
-        cache_date=args.cache_date,
-    )
-    print(f"Done: {result.as_of} (ARIMA {'trained' if result.trained_arima else 'cached'})")
-    for key in result.uploaded:
-        print(f"  uploaded {key}")
-    # ARIMA uses worker processes only when it trains with more than one
-    # worker (see forecasting/ticker_predict.py, fit_windows()).
-    n_workers = args.workers if args.workers is not None else default_worker_count()
-    workers_ran = n_workers if result.trained_arima and n_workers > 1 else 0
     peak = measure_peak_memory(workers_ran)
     if peak is None:
         print("Peak memory is not measured on this platform (macOS and Linux only).")
@@ -224,6 +221,62 @@ def run_one(args: argparse.Namespace, config: ModelingConfig) -> None:
     print(format_peak_memory(peak))
     if args.memory_report:
         write_peak_memory_json(peak, args.memory_report)
+
+
+def report_failure(error: Exception, args: argparse.Namespace, stage: str) -> None:
+    """
+    Print a failed run's traceback and then its summary, both to stderr and
+    without API keys or credentials, and write the report to
+    --failure-report, if given, for a backfill to collect.
+    """
+    report = build_failure_report(error, stage, secret_values(os.environ))
+    if args.failure_report:
+        write_failure_report_json(report, args.failure_report)
+    sys.stdout.flush()  # So the summary comes last when both go to one file.
+    print(report.traceback, file=sys.stderr)
+    print(format_failure_summary(report), file=sys.stderr)
+
+
+def run_one(args: argparse.Namespace, config: ModelingConfig) -> None:
+    """
+    Run the pipeline once, for the latest session or --as-of, then print the
+    uploaded keys, the time of each stage, and the run's peak memory. If the
+    pipeline fails, print the peak memory so far and what went wrong, and
+    exit with status 1.
+    """
+    # ARIMA uses worker processes only when it trains with more than one
+    # worker (see forecasting/ticker_predict.py, fit_windows()).
+    n_workers = args.workers if args.workers is not None else default_worker_count()
+    pool_size = n_workers if n_workers > 1 else 0
+    progress = RunProgress()
+    try:
+        result = run_pipeline(
+            upload=not args.no_upload,
+            retrain_arima=args.retrain_arima,
+            refresh_data=args.refresh_data,
+            arima_workers=args.workers,
+            ts_config=config.time_series_models,
+            po_config=config.portfolio_optimization,
+            bt_config=config.portfolio_backtest,
+            exogenous_variables=config.exogenous_variables,
+            as_of_date=args.as_of,
+            cache_date=args.cache_date,
+            progress=progress,
+        )
+    except Exception as error:
+        progress.finish()
+        # A run that failed while making the forecasts was training them.
+        trained = progress.forecasts_trained or (
+            progress.forecasts_trained is None and progress.stage == STAGE_FORECASTS
+        )
+        report_peak_memory(args, pool_size if trained else 0)
+        report_failure(error, args, progress.stage)
+        sys.exit(1)
+    print(f"Done: {result.as_of} (ARIMA {'trained' if result.trained_arima else 'cached'})")
+    for key in result.uploaded:
+        print(f"  uploaded {key}")
+    print(format_run_progress(progress))
+    report_peak_memory(args, pool_size if result.trained_arima else 0)
 
 
 def run_day_in_subprocess(
@@ -238,6 +291,7 @@ def run_day_in_subprocess(
     as_of = date.strftime("%Y-%m-%d")
     with tempfile.TemporaryDirectory() as folder:
         report_path = os.path.join(folder, "peak_memory.json")
+        failure_path = os.path.join(folder, "failure.json")
         command = [
             sys.executable,
             os.path.abspath(__file__),
@@ -247,6 +301,8 @@ def run_day_in_subprocess(
             cache_date,
             "--memory-report",
             report_path,
+            "--failure-report",
+            failure_path,
             "--config",
             args.config,
         ]
@@ -259,11 +315,12 @@ def run_day_in_subprocess(
         start = time.monotonic()
         returncode = subprocess.run(command).returncode
         seconds = time.monotonic() - start
-        # A run that failed before measuring, or ran where memory is not
-        # measured (Windows), has written no report.
+        # A run that was killed, or ran where memory is not measured
+        # (Windows), has written no report.
         peak = None
         if os.path.exists(report_path):
             peak = read_peak_memory_json(report_path)
+        failure = read_failure_report_json(failure_path) if returncode != 0 else None
     if returncode == 0:
         return DayResult(
             as_of=as_of, status=STATUS_COMPLETED, seconds=seconds, peak=peak
@@ -273,7 +330,8 @@ def run_day_in_subprocess(
         status=STATUS_FAILED,
         seconds=seconds,
         peak=peak,
-        error=f"exit status {returncode}; see that run's output above",
+        error=failure.message if failure else describe_exit(returncode),
+        failure=failure,
     )
 
 

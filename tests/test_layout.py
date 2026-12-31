@@ -27,6 +27,7 @@ from aliciadata_finance_backend.storage.layout import (
     TIME_SERIES,
     as_of_date_str,
     backfill_log_path,
+    backfill_traceback_path,
     bucket_key,
     ensure_parent_dir,
     local_output_path,
@@ -207,3 +208,12 @@ def test_backfill_log_path_is_under_output_backfill_named_by_utc_start():
         OUTPUT_ROOT, "backfill", "backfill_20261114T090503Z.csv"
     )
     assert backfill_log_path(started, "elsewhere").startswith("elsewhere")
+
+
+def test_backfill_tracebacks_are_in_a_folder_named_after_the_log():
+    log_path = os.path.join("output", "backfill", "backfill_20261114T090503Z.csv")
+    assert backfill_traceback_path(log_path, "2026-12-16") == os.path.join(
+        "output", "backfill", "backfill_20261114T090503Z_failures", "2026-12-16.txt"
+    )
+    with pytest.raises(ValueError):
+        backfill_traceback_path(log_path, "../2026-12-16")

@@ -23,6 +23,10 @@ A backfill (scripts/run_optimization_and_time_series.py --past-days) also
 writes one table of its runs, which is not uploaded:
 
     output/backfill/backfill_<started, YYYYMMDDTHHMMSSZ>.csv
+
+and the full traceback of each failed date, also not uploaded:
+
+    output/backfill/backfill_<started>_failures/YYYY-MM-DD.txt
 """
 
 import os
@@ -53,7 +57,7 @@ TICKER_NAMES_FILENAME = "ticker_names.yml"
 # The version of docs/INTERFACE_CONTRACT.md that the uploaded files follow,
 # written to every metadata file as contract_version. A test checks that it
 # equals the version in that file, so bump both together.
-CONTRACT_VERSION = 58
+CONTRACT_VERSION = 59
 
 BACKFILL = "backfill"
 
@@ -215,6 +219,28 @@ def backfill_log_path(started: datetime, output_root: str = OUTPUT_ROOT) -> str:
     return os.path.join(
         output_root, BACKFILL, f"backfill_{started.strftime('%Y%m%dT%H%M%SZ')}.csv"
     )
+
+
+def backfill_traceback_path(log_path: str, as_of: str) -> str:
+    """
+    Return the local path of a failed backfill date's traceback, in a folder
+    next to the backfill's log and named after it. Does not create anything.
+
+    Parameters
+    ----------
+    log_path : str
+        The backfill's log (backfill_log_path()).
+
+    as_of : str
+        The failed date, YYYY-MM-DD.
+
+    Returns
+    -------
+    str
+        "<log path without .csv>_failures/YYYY-MM-DD.txt".
+    """
+    _validate_as_of(as_of)
+    return os.path.join(f"{os.path.splitext(log_path)[0]}_failures", f"{as_of}.txt")
 
 
 def ensure_parent_dir(path: str) -> str:
