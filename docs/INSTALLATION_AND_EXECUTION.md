@@ -56,16 +56,32 @@ What it does:
 1. **One download.** Prices are downloaded once, long enough for the oldest date (that date's history plus one session per later date), or read from today's cached download if it is long enough. Before any date runs, the backfill checks that every ticker has a close on every NYSE session the runs need, and stops with the first ticker and date that is missing if not. The risk-free rate history is then fetched once, back to before the oldest date's first rebalance. Both caches in `input/` are named by the day the backfill started, and every date reads them, even if the backfill runs past midnight, so nothing is downloaded again.
 2. **One run per date, oldest first.** Each date is a full run of this script with `--as-of` that date, in its own process: it uses only prices up to that date, writes that date's folders in `output/`, and uploads them before the next date starts. `--no-upload`, `--retrain-arima`, `--workers`, and `--config` apply to every date; `--refresh-data` applies to the one download.
 3. **Skipping complete dates.** A date that is already complete is skipped, unless `--force` is given. When uploading, "complete" means available in the bucket's configured folders (its `optimization_metadata.yml` and `all_forecasts.csv` exist), so a backfill to dev does not make production skip any date. With `--no-upload`, it means the same two files exist in `output/`. A recomputed date reuses its cached ARIMA forecasts if they still match the data and settings, unless `--retrain-arima` is given. An interrupted backfill can therefore be resumed by running the same command again.
-4. **Failures.** A date that fails does not stop the others. At the end the backfill lists the failed dates, and the script exits with status 1 if any failed.
-5. **Per-date log.** Each date's status, run time, and peak memory (in MiB, as in "Peak memory" below) are appended to `output/backfill/backfill_<UTC start time>.csv` as it finishes, so even an interrupted backfill leaves its table. Each date runs in its own process because the peak memory counters cannot be reset within one process.
+4. **Failures.** A date that fails does not stop the others. At the end the backfill lists the failed dates with the stage each failed in, its error, and its traceback file, and the script exits with status 1 if any failed.
+5. **Per-date log.** Each date's status, run time, and peak memory (in MiB, as in "Peak memory" below) are appended to `output/backfill/backfill_<UTC start time>.csv` as it finishes, so even an interrupted backfill leaves its table. Each date runs in its own process because the peak memory counters cannot be reset within one process. For a failed date, the row also says what went wrong:
+
+   | Column | Meaning |
+   | --- | --- |
+   | `error` | The error message, on one line. If the run was killed before it could report, the signal that killed it, such as `killed by SIGKILL (possibly out of memory)`, or its exit status. |
+   | `stage` | Where the run was: `setup`, `data`, `forecasts`, `optimization`, `backtest`, or `upload`. |
+   | `error_type` | The Python exception, such as `InvariantError`. |
+   | `error_location` | The file, line, and function in this package that raised it. |
+   | `details` | For optimization failures, JSON with the values behind it: which check failed, the observed value and its limit, the solver's status, iterations, and attempts, how far from optimal the result can be (`improvement_bound`), and the weights. Empty for other errors. |
+
+   The full traceback of each failed date is in `output/backfill/backfill_<UTC start time>_failures/YYYY-MM-DD.txt`. API keys and credentials are removed from the log and the tracebacks.
 
 Backfilled dates are computed with today's method, settings, and adjusted prices, which can differ from what was available on the date itself (for example after a later split). Their metadata files record when they were computed (`computed_at`) and the contract version (`contract_version`); see `INTERFACE_CONTRACT.md`, "Re-runs and past dates".
 
 Expect roughly one normal run's time per date. About 20 to 40 minutes for 60 dates on the M4 Pro machines was measured before the forecasts' scored days grew about fourfold (contract v52); the ARIMA work grows in proportion, so expect that part of each run to take about four times as long, and about twice that again since ARIMAX was added (contract v54), which fits four candidate orders per window next to ARIMA's three, and about twice that again since there are three ARIMAX models (contract v58). Try a backfill against the dev folders first.
 
+#### Run times and failures
+
+After a successful run, the script prints the time of each stage (setup, data, forecasts, optimization, backtest, upload) and the number of portfolio solves, with how many needed a retry. A solve is one max Sharpe ratio or minimum variance portfolio: two for the live optimization, plus one per backtest rebalance. Retries are harmless, but many of them mean the optimizer is struggling with the data.
+
+A failed run prints its traceback and then, as its last lines, a short summary: the stage, the error, its location, and any values behind it. In production these are the last lines of that day's cron output. API keys and credentials are removed from both.
+
 #### Peak memory
 
-After a successful run, after the uploads, the script prints the run's peak memory, for sizing the machine it runs on (for example a VPS). The figures are resident set sizes (physical RAM) in MiB (1 MiB = 1,048,576 bytes), read from the operating system's counters:
+At the end of a run, after the uploads or a failure, the script prints the run's peak memory, for sizing the machine it runs on (for example a VPS). The figures are resident set sizes (physical RAM) in MiB (1 MiB = 1,048,576 bytes), read from the operating system's counters:
 
 - **Main process:** the peak of the process running the pipeline.
 - **Largest ARIMA worker:** the peak of the largest worker process (ARIMA and ARIMAX share the pool), shown only when the models were trained with more than one worker. With cached forecasts (no `--retrain-arima` on a date already trained) or `--workers 1`, no workers run, and the main process's peak is the whole run's.

@@ -294,10 +294,30 @@ def test_invariants_reject_a_point_above_the_max_sharpe_ratio(checked):
     problem, res = checked
     returns = res.simulated_returns.copy()
     returns[0] = 1e6
-    with pytest.raises(InvariantError, match="Sharpe ratio"):
+    with pytest.raises(InvariantError, match="Sharpe ratio") as info:
         check_optimization_invariants(
             problem, dataclasses.replace(res, simulated_returns=returns)
         )
+    # The values behind the failure, for the failure report.
+    details = info.value.details
+    assert details["check"] == "highest Sharpe ratio"
+    assert details["observed"] > details["limit"] > details["max_sharpe_ratio"]
+
+
+def test_a_failed_check_reports_how_the_portfolios_were_solved(wide, monkeypatch):
+    def failing_check(problem, result):
+        raise InvariantError("disagreement", {"check": "a check"})
+
+    monkeypatch.setattr(workflow, "check_optimization_invariants", failing_check)
+    with pytest.raises(InvariantError) as info:
+        run_portfolio_optimization(wide, DAILY_RF, SETTINGS)
+    details = info.value.details
+    assert details["check"] == "a check"
+    assert details["max_sharpe_solver"]["attempts"] >= 1
+    assert details["min_variance_solver"]["attempts"] >= 1
+    weights = list(details["max_sharpe_weights_pct"].values())
+    assert weights == sorted(weights, reverse=True)
+    assert sum(weights) == pytest.approx(100, abs=1e-2)
 
 
 def test_invariants_reject_a_point_left_of_the_frontier(checked):
@@ -490,8 +510,8 @@ def test_comment_does_not_change_the_parsed_metadata(result):
 @pytest.mark.parametrize(
     "optimizer, name",
     [
-        ("min_variance_weights", "minimum variance"),
-        ("max_sharpe_weights", "max Sharpe ratio"),
+        ("solve_min_variance", "minimum variance"),
+        ("solve_max_sharpe", "max Sharpe ratio"),
     ],
 )
 def test_unconverged_optimization_stops_the_run(wide, monkeypatch, optimizer, name):

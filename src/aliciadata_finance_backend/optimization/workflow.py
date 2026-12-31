@@ -31,7 +31,8 @@ Conventions:
   keeps the capital allocation line straight.
 - Mean returns and covariance are estimated from about one year of daily
   data, so the results are noisy.
-- The minimum variance and max Sharpe ratio optimizations must converge;
+- The minimum variance and max Sharpe ratio portfolios must be proven optimal
+  to within a small tolerance (see portfolio.py), whatever the solver reports;
   otherwise portfolio.OptimizationError stops the run before the optimization
   files are written and before anything is uploaded. An
   efficient-frontier target return that cannot be reached is recorded as NaN
@@ -50,10 +51,11 @@ import yaml
 from aliciadata_finance_backend.config import PortfolioOptimizationConfig
 from aliciadata_finance_backend.optimization.portfolio import (
     OptimizationError,
+    Solution,
     efficient_frontier,
     max_return_weights,
-    max_sharpe_weights,
-    min_variance_weights,
+    solve_max_sharpe,
+    solve_min_variance,
 )
 from aliciadata_finance_backend.optimization.problem import (
     TRADING_DAYS_PER_YEAR,
@@ -74,9 +76,9 @@ OPTIMUM_PORTFOLIO_COMMENT = (
 # documented in docs/INTERFACE_CONTRACT.md.
 CAPITAL_ALLOCATION_LINE_POINTS = 100
 
-# Tolerances of the invariant checks. They allow for SLSQP's convergence
-# tolerance (about 1e-6 on the daily objective and on each equality
-# constraint) and are far smaller than anything visible in the plot.
+# Tolerances of the invariant checks. They allow for the optimality tolerances
+# in portfolio.py and for SLSQP's default tolerance (1e-6) on the efficient
+# frontier's points, and are far smaller than anything visible in the plot.
 # Largest allowed constraint violation of any weight vector (fraction of the
 # portfolio, so 1e-5 is 0.001 percentage points of weight).
 WEIGHT_TOLERANCE = 1e-5
@@ -167,6 +169,8 @@ class OptimizationResult:
     allocation line, from (0, annual_risk_free_rate) to the max Sharpe ratio
     point. asset_returns and asset_risks describe each asset on its own (in
     the order of tickers). weight_cap is a fraction of the portfolio.
+    min_var_solution and max_sharpe_solution say how the solver found those two
+    portfolios (not uploaded).
     """
 
     date_from: pd.Timestamp
@@ -196,6 +200,8 @@ class OptimizationResult:
     max_return_return: float
     max_return_weights: np.ndarray
     random_portfolios: RandomPortfolioSummary
+    min_var_solution: Solution
+    max_sharpe_solution: Solution
 
     @property
     def max_sharpe_weights_pct(self) -> dict[str, float]:
@@ -377,8 +383,8 @@ def run_portfolio_optimization(
     Raises
     ------
     portfolio.OptimizationError
-        If the minimum variance or max Sharpe ratio optimization does not
-        converge.
+        If the minimum variance or max Sharpe ratio portfolio cannot be
+        proven optimal.
 
     InvariantError
         If the results violate check_optimization_invariants().
@@ -395,8 +401,10 @@ def run_portfolio_optimization(
     print(pd.DataFrame(problem.daily_cov, index=problem.tickers, columns=problem.tickers))
     print(f"Weight cap per ticker: {problem.weight_cap:.4f}")
 
-    min_var_w = min_variance_weights(problem)
-    max_sharpe_w = max_sharpe_weights(problem)
+    min_var_solution = solve_min_variance(problem)
+    max_sharpe_solution = solve_max_sharpe(problem, min_var_solution)
+    min_var_w = min_var_solution.weights
+    max_sharpe_w = max_sharpe_solution.weights
     max_return_w = max_return_weights(problem)
     targets, frontier_w = efficient_frontier(
         problem,
@@ -455,6 +463,8 @@ def run_portfolio_optimization(
             equal_weight.annualized_return,
             settings,
         ),
+        min_var_solution=min_var_solution,
+        max_sharpe_solution=max_sharpe_solution,
     )
     print("Random portfolios:")
     print(result.random_portfolios)
@@ -464,12 +474,32 @@ def run_portfolio_optimization(
     print(result.max_sharpe_weights_pct)
     print("annualized_optimum_return, annualized_optimum_volatility, annualized_sharpe_ratio")
     print(result.max_sharpe_return, result.max_sharpe_risk, result.sharpe_ratio)
-    check_optimization_invariants(problem, result)
+    try:
+        check_optimization_invariants(problem, result)
+    except InvariantError as error:
+        error.details.update(_solver_details(result))
+        raise
     return result
 
 
-def _fail(message: str) -> None:
-    raise InvariantError(f"Optimization plot data check failed: {message}")
+def _solver_details(result: OptimizationResult) -> dict:
+    """
+    How the two optimized portfolios were found, for InvariantError.details:
+    the solver outcome of each, and the max Sharpe ratio weights in percent,
+    largest first, without those that are zero apart from rounding noise.
+    """
+    weights = sorted(
+        result.max_sharpe_weights_pct.items(), key=lambda item: item[1], reverse=True
+    )
+    return {
+        "max_sharpe_solver": result.max_sharpe_solution.details(),
+        "min_variance_solver": result.min_var_solution.details(),
+        "max_sharpe_weights_pct": {t: round(w, 4) for t, w in weights if w > 1e-6},
+    }
+
+
+def _fail(message: str, **details) -> None:
+    raise InvariantError(f"Optimization plot data check failed: {message}", details)
 
 
 def check_optimization_invariants(
@@ -522,7 +552,12 @@ def check_optimization_invariants(
     ):
         violation = problem.max_constraint_violation(weights)
         if len(violation) and not violation.max() <= WEIGHT_TOLERANCE:
-            _fail(f"a {name} violates the weight constraints by {violation.max():.3g}.")
+            _fail(
+                f"a {name} violates the weight constraints by {violation.max():.3g}.",
+                check="weight constraints",
+                observed=violation.max(),
+                limit=WEIGHT_TOLERANCE,
+            )
 
     # 2. Max Sharpe ratio is the best feasible Sharpe ratio
     sharpe_limit = result.sharpe_ratio + SHARPE_TOLERANCE * (1 + abs(result.sharpe_ratio))
@@ -537,8 +572,12 @@ def check_optimization_invariants(
         sharpe = (returns - result.annual_risk_free_rate) / risks
         if len(sharpe) and not sharpe.max() <= sharpe_limit:
             _fail(
-                f"a {name} has Sharpe ratio {sharpe.max():.6g}, above the max "
-                f"Sharpe ratio {result.sharpe_ratio:.6g}."
+                f"a point ({name}) has Sharpe ratio {sharpe.max():.6g}, above the max "
+                f"Sharpe ratio {result.sharpe_ratio:.6g}.",
+                check="highest Sharpe ratio",
+                observed=sharpe.max(),
+                limit=sharpe_limit,
+                max_sharpe_ratio=result.sharpe_ratio,
             )
 
     # 3. No random portfolio left of the efficient frontier
@@ -552,23 +591,42 @@ def check_optimization_invariants(
         sim_risks < frontier_risks[None, :] * (1 - RISK_RELATIVE_TOLERANCE)
     )
     if left.any():
-        _fail(f"{int(left.any(axis=1).sum())} random portfolio(s) lie left of the frontier.")
+        _fail(
+            f"{int(left.any(axis=1).sum())} random portfolio(s) lie left of the frontier.",
+            check="left of the frontier",
+            observed=left.any(axis=1).sum(),
+            limit=0,
+        )
     if not result.simulated_risks.min() >= result.min_var_risk * (1 - RISK_RELATIVE_TOLERANCE):
-        _fail("a random portfolio has less volatility than the minimum variance portfolio.")
+        _fail(
+            "a random portfolio has less volatility than the minimum variance portfolio.",
+            check="lowest volatility",
+            observed=result.simulated_risks.min(),
+            limit=result.min_var_risk * (1 - RISK_RELATIVE_TOLERANCE),
+        )
 
     # 4. Minimum variance volatility is the frontier's smallest volatility
     smallest = frontier_risks.min()
     if not abs(smallest - result.min_var_risk) <= RISK_RELATIVE_TOLERANCE * result.min_var_risk:
         _fail(
             f"the minimum variance volatility {result.min_var_risk:.6g} differs from the "
-            f"smallest efficient frontier volatility {smallest:.6g}."
+            f"smallest efficient frontier volatility {smallest:.6g}.",
+            check="minimum variance volatility",
+            observed=smallest,
+            expected=result.min_var_risk,
+            relative_tolerance=RISK_RELATIVE_TOLERANCE,
         )
 
     # 5. Frontier returns equal their targets
     achieved = problem.portfolio_stats(result.frontier_weights[reached]).annualized_return
     gap = np.abs(achieved - targets).max()
     if not gap <= RETURN_TOLERANCE:
-        _fail(f"an efficient frontier point misses its target return by {gap:.3g}.")
+        _fail(
+            f"an efficient frontier point misses its target return by {gap:.3g}.",
+            check="frontier target return",
+            observed=gap,
+            limit=RETURN_TOLERANCE,
+        )
 
     # 6. Capital allocation line
     xs, ys = result.tangency_risks, result.tangency_returns
@@ -591,7 +649,11 @@ def check_optimization_invariants(
     if not abs(result.max_return_return - closed_form) <= RETURN_TOLERANCE:
         _fail(
             f"the maximum return portfolio earns {result.max_return_return:.6g}, not "
-            f"the closed-form maximum feasible return {closed_form:.6g}."
+            f"the closed-form maximum feasible return {closed_form:.6g}.",
+            check="maximum return",
+            observed=result.max_return_return,
+            expected=closed_form,
+            tolerance=RETURN_TOLERANCE,
         )
     if not np.isclose(
         result.frontier_returns[-1],

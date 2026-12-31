@@ -46,8 +46,8 @@ Conventions:
   price the optimization has just used, with no transaction costs or
   slippage. This is not an execution-realistic trading simulation, and the
   universe of tickers is fixed and was chosen with hindsight.
-- Fallback: if an optimization does not converge, or its weights violate the
-  constraints, the portfolio rebalances back to the previous target weights
+- Fallback: if an optimization cannot be proven optimal after its retries (see
+  portfolio.py), or its weights violate the constraints, the portfolio rebalances back to the previous target weights
   (equal weights for the first rebalance), which use only earlier information
   and are always feasible. Each rebalance records its status.
 

@@ -243,3 +243,42 @@ def test_single_asset_weights_give_each_assets_own_statistics():
     stats = p.portfolio_stats(p.single_asset_weights())
     np.testing.assert_allclose(stats.annualized_return, p.daily_mean_returns * 252)
     np.testing.assert_allclose(stats.risk, np.sqrt(np.diag(p.daily_cov) * 252))
+
+
+def test_max_linear_weights_fill_the_highest_scores_up_to_the_cap():
+    problem = PortfolioProblem(
+        tickers=("A", "B", "C", "D", "E"),
+        daily_mean_returns=np.array([0.05, 0.12, 0.08, 0.20, 0.01]),
+        daily_cov=np.eye(5),
+        daily_risk_free_rate=0.01,
+        weight_cap_multiple=2,  # A cap of 40 %.
+    )
+    scores = np.array([3.0, -1.0, 2.0, 0.0, 5.0])
+    np.testing.assert_allclose(
+        problem.max_linear_weights(scores), [0.4, 0.0, 0.2, 0.0, 0.4], atol=1e-15
+    )
+    # The maximum return portfolio is the case where the scores are the returns.
+    np.testing.assert_array_equal(
+        problem.max_linear_weights(problem.daily_mean_returns),
+        problem.max_return_weights_closed_form(),
+    )
+
+
+def test_max_linear_gain_and_daily_covariances():
+    cov = np.array([[2.0, 0.5, 0.0], [0.5, 1.0, 0.2], [0.0, 0.2, 3.0]])
+    problem = PortfolioProblem(
+        tickers=("A", "B", "C"),
+        daily_mean_returns=np.array([0.1, 0.2, 0.3]),
+        daily_cov=cov,
+        daily_risk_free_rate=0.01,
+        weight_cap_multiple=1.5,  # A cap of 50 %.
+    )
+    scores = np.array([1.0, 4.0, 2.0])
+    # The best score is 0.5 × 4 + 0.5 × 2 = 3.
+    assert problem.max_linear_gain(scores, np.array([0.5, 0.5, 0.0])) == pytest.approx(0.5)
+    assert problem.max_linear_gain(scores, np.array([0.0, 0.5, 0.5])) == 0.0
+    weights = np.array([0.5, 0.3, 0.2])
+    np.testing.assert_allclose(problem.daily_covariances(weights), [1.15, 0.59, 0.66])
+    assert problem.daily_variance(weights) == pytest.approx(
+        weights @ problem.daily_covariances(weights)
+    )
