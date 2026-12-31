@@ -72,6 +72,7 @@ import datetime
 import os
 from dataclasses import dataclass
 from typing import Callable, Protocol
+import numpy as np
 import pandas as pd
 from aliciadata_finance_backend.config import (
     EXOGENOUS_SOURCE_AGGREGATES,
@@ -128,16 +129,27 @@ from aliciadata_finance_backend.optimization.backtest import (
 )
 from aliciadata_finance_backend.optimization.portfolio import (
     RISK_FREE_SERIES,
+    OptimizationError,
     has_rate_before,
     risk_free_history_start,
     risk_free_rate_before,
+    solve_max_sharpe,
 )
+from aliciadata_finance_backend.optimization.problem import PortfolioProblem
 from aliciadata_finance_backend.optimization.workflow import (
     build_optimization_metadata,
     run_portfolio_optimization,
     verify_optimization_files,
     write_optimization_metadata,
     write_plot_data_h5,
+)
+from aliciadata_finance_backend.run_progress import (
+    STAGE_BACKTEST,
+    STAGE_DATA,
+    STAGE_FORECASTS,
+    STAGE_OPTIMIZATION,
+    STAGE_UPLOAD,
+    RunProgress,
 )
 from aliciadata_finance_backend.storage.layout import (
     ALL_FORECASTS_FILENAME,
@@ -585,6 +597,26 @@ class PipelineResult:
     uploaded: tuple[str, ...]
 
 
+def _recording_optimizer(
+    progress: RunProgress,
+) -> Callable[[PortfolioProblem], np.ndarray]:
+    """
+    The backtest's optimizer, portfolio.max_sharpe_weights(), also adding each
+    solve's number of attempts to progress.solve_attempts, failed or not.
+    """
+
+    def optimize(problem: PortfolioProblem) -> np.ndarray:
+        try:
+            solution = solve_max_sharpe(problem)
+        except OptimizationError as error:
+            progress.solve_attempts.append(error.details.get("attempts", 1))
+            raise
+        progress.solve_attempts.append(solution.attempts)
+        return solution.weights
+
+    return optimize
+
+
 def upload_folders() -> tuple[str, str]:
     """
     Check the environment for everything an upload needs, and return the
@@ -663,6 +695,7 @@ def run_pipeline(
     as_of_date: pd.Timestamp | None = None,
     cache_date: str | None = None,
     computed_at: str | None = None,
+    progress: RunProgress | None = None,
     exogenous_variables: tuple[ExogenousVariable, ...],
 ) -> PipelineResult:
     """
@@ -756,6 +789,12 @@ def run_pipeline(
         Defaults to None, the current UTC time when the run starts, as
         YYYY-MM-DDTHH:MM:SSZ; tests pass a fixed value.
 
+    progress : RunProgress, optional
+        Updated as the run goes: the current stage, the time of each finished
+        stage, and the attempts of each portfolio solve. The caller keeps it,
+        so it can report where a failed run stopped. Defaults to None, a new
+        one that is discarded.
+
     exogenous_variables : tuple[ExogenousVariable, ...]
         The ARIMAX regressors from the configuration file
         (ModelingConfig.exogenous_variables). Their values are loaded and
@@ -776,6 +815,7 @@ def run_pipeline(
         data or is not a session in it (a weekend, an NYSE holiday, or a
         session missing from the data).
     """
+    progress = progress if progress is not None else RunProgress()
     if upload:
         time_series_folder, portfolio_folder = upload_folders()
         uploader = uploader if uploader is not None else S3Uploader()
@@ -785,6 +825,7 @@ def run_pipeline(
     # 1. Prices. For a past as-of date, every later session is cut off here,
     # before any step sees the data, and the download also covers the
     # sessions after it.
+    progress.start(STAGE_DATA)
     n_required = required_sessions(ts_config, bt_config)
     n_download = price_download_sessions(ts_config, bt_config)
     arima_sessions = ts_config.arima_window_sessions
@@ -867,6 +908,7 @@ def run_pipeline(
     # 2. ARIMA and ARIMAX forecasts (cached per as-of date). A cached CSV
     # without ARIMAX forecasts, or trained with other settings, is retrained.
     # The settings file is local only; it is not in the upload list below.
+    progress.start(STAGE_FORECASTS)
     forecasts_path = local_output_path(
         TIME_SERIES, as_of, ALL_FORECASTS_FILENAME, output_root
     )
@@ -892,6 +934,7 @@ def run_pipeline(
         ),
         settings_path=forecasts_settings_path,
     )
+    progress.forecasts_trained = trained_arima
 
     # 2b. Forecast metrics, from the CSV exactly as written (also for cached
     # forecasts). The live forecast's training window is the last window.
@@ -938,6 +981,7 @@ def run_pipeline(
     # 3. Portfolio optimization, with the risk-free rate from the yields of
     # step 1b, which reach back before the backtest's first rebalance, the
     # earliest optimization date.
+    progress.start(STAGE_OPTIMIZATION)
     backtest_prices = last_n_sessions(wide_df, backtest_sessions)
     risk_free_rate_data = risk_free_rate_before(yields_df, wide_df.index[-1])
     print(risk_free_rate_data)
@@ -947,6 +991,10 @@ def run_pipeline(
         risk_free_rate_data["daily_risk_free_rate"],
         po_config,
     )
+    progress.solve_attempts += [
+        result.min_var_solution.attempts,
+        result.max_sharpe_solution.attempts,
+    ]
     plot_data_path = ensure_parent_dir(
         local_output_path(
             PORTFOLIO_OPTIMIZATION, as_of, OPTIMIZATION_PLOT_DATA_FILENAME, output_root
@@ -971,6 +1019,7 @@ def run_pipeline(
     verify_optimization_files(plot_data_path, metadata_path)
 
     # 4. Portfolio backtest
+    progress.start(STAGE_BACKTEST)
     backtest_result = run_portfolio_backtest(
         backtest_prices,
         yields_df,
@@ -979,6 +1028,7 @@ def run_pipeline(
         rebalance_interval=bt_config.rebalance_interval_sessions,
         weight_cap_multiple=po_config.weight_cap_multiple,
         expected_sessions=sessions_getter(backtest_prices.index[-1], backtest_sessions),
+        optimizer=_recording_optimizer(progress),
     )
     backtest_daily_path = ensure_parent_dir(
         local_output_path(
@@ -1018,6 +1068,7 @@ def run_pipeline(
     if not upload:
         print("Skipping uploads (--no-upload).")
     else:
+        progress.start(STAGE_UPLOAD)
         for local_path, folder, filename in (
             (forecasts_path, time_series_folder, ALL_FORECASTS_FILENAME),
             (
@@ -1043,6 +1094,7 @@ def run_pipeline(
             key = object_key(folder, as_of, filename)
             uploader.upload_file(local_path, key)
             uploaded.append(key)
+    progress.finish()
 
     return PipelineResult(
         as_of=as_of,

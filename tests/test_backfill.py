@@ -8,6 +8,7 @@ real input/ and output/ folders.
 """
 
 import csv
+import json
 import os
 
 import numpy as np
@@ -39,6 +40,7 @@ from aliciadata_finance_backend.config import (
     TimeSeriesConfig,
 )
 from aliciadata_finance_backend.data.prices import pivot_close_wide
+from aliciadata_finance_backend.failure_report import FailureReport
 from aliciadata_finance_backend.memory_usage import BYTES_PER_MIB, PeakMemory
 from aliciadata_finance_backend.pipeline import (
     treasury_yields_first_date,
@@ -427,6 +429,10 @@ def test_log_row_in_mib():
         "workers": "2",
         "upper_bound_mib": "700.0",
         "error": "",
+        "stage": "",
+        "error_type": "",
+        "error_location": "",
+        "details": "",
     }
     assert tuple(row) == BACKFILL_LOG_COLUMNS
 
@@ -446,6 +452,44 @@ def test_log_has_one_header_and_a_row_per_append(tmp_path):
         rows = list(csv.DictReader(f))
     assert [row["as_of"] for row in rows] == ["2026-11-12", "2026-11-13"]
     assert rows[1]["error"] == "boom"
+
+
+FAILURE = FailureReport(
+    stage="optimization",
+    error_type="InvariantError",
+    message="a check failed, by a lot",
+    location="workflow.py:539 check_optimization_invariants",
+    details={"check": "highest Sharpe ratio", "observed": 1.18493},
+    traceback="Traceback (most recent call last):\n  ...\n",
+)
+
+
+def test_a_failed_date_says_what_went_wrong_in_one_row(tmp_path):
+    path = str(tmp_path / "log.csv")
+    result = DayResult(
+        "2026-12-16", STATUS_FAILED, 145.0, PEAK, FAILURE.message, FAILURE
+    )
+    append_backfill_log(result, path)
+    with open(path, newline="") as f:
+        (row,) = csv.DictReader(f)
+    assert row["error"] == FAILURE.message
+    assert row["stage"] == "optimization"
+    assert row["error_type"] == "InvariantError"
+    assert row["error_location"] == FAILURE.location
+    assert json.loads(row["details"]) == FAILURE.details
+    assert row["main_mib"] == "300.0"  # Memory is logged for failed runs too.
+    with open(path) as f:
+        assert len(f.read().splitlines()) == 2
+
+
+def test_new_log_columns_come_after_the_old_ones():
+    assert BACKFILL_LOG_COLUMNS[7:] == (
+        "error",
+        "stage",
+        "error_type",
+        "error_location",
+        "details",
+    )
 
 
 # The loop
@@ -515,3 +559,25 @@ def test_the_log_is_written_as_each_date_finishes(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         run_backfill(DATES, run_day, lambda as_of: False, False, log)
     assert [row["as_of"] for row in read_log(log)] == ["2026-11-11", "2026-11-12"]
+
+
+def test_failed_dates_get_a_traceback_file_named_in_the_summary(tmp_path):
+    log = str(tmp_path / "log.csv")
+
+    def run_day(date):
+        as_of = date.strftime("%Y-%m-%d")
+        if date == DATES[0]:
+            return DayResult(as_of, STATUS_FAILED, 1.0, None, "killed by SIGKILL")
+        if date == DATES[1]:
+            return DayResult(as_of, STATUS_FAILED, 1.0, PEAK, FAILURE.message, FAILURE)
+        return DayResult(as_of, STATUS_COMPLETED, 1.0, PEAK)
+
+    results = run_backfill(DATES, run_day, lambda as_of: False, False, log)
+    folder = tmp_path / "log_failures"
+    # Only the date with a report has a traceback.
+    assert [path.name for path in folder.iterdir()] == ["2026-11-12.txt"]
+    assert (folder / "2026-11-12.txt").read_text() == FAILURE.traceback
+    summary = format_backfill_summary(results, log)
+    assert "2026-11-11: killed by SIGKILL" in summary
+    assert f"2026-11-12 [optimization]: {FAILURE.message}" in summary
+    assert str(folder / "2026-11-12.txt") in summary
